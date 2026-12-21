@@ -5,6 +5,7 @@ on:
     branches: ["main"]
     tags: ["v*"]
   pull_request:
+    branches: ["main"]
   workflow_dispatch:
     inputs:
       bump:
@@ -35,8 +36,27 @@ jobs:
           toolchain: 1.98.0
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Install Python Pillow for atlas checks
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-pil
+      - name: Python script syntax checks
+        run: |
+          python3 -m py_compile \
+            scripts/gen_font_atlas.py \
+            scripts/gen_icon_atlas.py \
+            packaging/webos/verify-ipk.py \
+            packaging/webos/verify-binary.py \
+            scripts/compute_release_version.py
       - name: Release version script self-test
         run: python3 scripts/compute_release_version.py --self-test
+      - name: Icon atlas freshness check & CLI smoke tests
+        run: |
+          python3 scripts/gen_icon_atlas.py --check
+          python3 scripts/gen_font_atlas.py --help
+          python3 scripts/gen_font_atlas.py --out /tmp/ci_font_atlas_smoke.rs
+          rm -f /tmp/ci_font_atlas_smoke.rs
+          python3 packaging/webos/verify-ipk.py --help
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Clippy (desktop)
@@ -75,11 +95,40 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Computed release version: v${VERSION}"
-      - name: Install webOS CLI & asset tools
+      - name: Install webOS CLI, asset tools & glslang-tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq librsvg2-bin python3-pil binutils
+          sudo apt-get install -y -qq librsvg2-bin python3-pil binutils glslang-tools
           npm install -g @webos-tools/cli@3.2.6
+      - name: Validate GLSL ES 1.00 shaders with glslangValidator
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, sys
+          from pathlib import Path
+
+          found = 0
+          for rs in sorted(Path("crates").rglob("*.rs")):
+              src = rs.read_text(encoding="utf-8")
+              for m in re.finditer(r'pub const (\w+_(FRAG|VERT)_GLSL100): &str = r#"(.*?)"#;', src, re.S):
+                  name, kind, body = m.group(1), m.group(2), m.group(3)
+                  found += 1
+                  assert "#version 300" not in body, f"{name}: forbidden #version 300"
+                  assert "GL_FRAGMENT_PRECISION_HIGH &&" not in body, f"{name}: Mali-400 P0001 pattern"
+                  assert "#define GL_" not in body, f"{name}: forbidden #define GL_*"
+                  stage = "frag" if kind == "FRAG" else "vert"
+                  shader = "#version 100\n" + body
+                  res = subprocess.run(
+                      ["glslangValidator", "--stdin", "-S", stage],
+                      input=shader,
+                      text=True,
+                      capture_output=True,
+                  )
+                  if res.returncode != 0:
+                      print(f"FAIL: {name} ({rs}):\n{res.stdout}\n{res.stderr}", file=sys.stderr)
+                      sys.exit(1)
+                  print(f"OK: {name} ({rs}, {stage})")
+          assert found >= 1, "No GLSL ES 1.00 shaders found to validate!"
+          PY
       - name: Cache & install openlgtv/buildroot-nc4 SDK (2026.11-webos)
         id: sdk-cache
         uses: actions/cache@v4
@@ -93,6 +142,11 @@ jobs:
           TREE="$(cargo tree -p twitch-app --target armv7-unknown-linux-gnueabi --no-default-features --features webos --prefix none)"
           if echo "${TREE}" | grep -Eq '^(x11rb|zbus|zbus-secret-service-keyring-store|pipewire|fastframe-tray|keyring-core|eframe|rfd|winit|glutin|projectm-sys) v'; then
             echo "Forbidden desktop crate leaked into webOS build!" >&2
+            exit 1
+          fi
+          DIRECT="$(cargo tree -p twitch-app --target armv7-unknown-linux-gnueabi --no-default-features --features webos --depth 1 --prefix none)"
+          if echo "${DIRECT}" | grep -Eq '^open v'; then
+            echo "Forbidden direct 'open' crate dependency detected!" >&2
             exit 1
           fi
       - name: Clippy (ARMv7 webOS)
@@ -110,10 +164,14 @@ jobs:
       - name: 7-Gate ELF/ABI verification (verify-binary.py)
         run: |
           source packaging/webos/webos-env.sh ~/.local/share/webos-sdk
-          mkdir -p dist
+          mkdir -p dist dist-bundled-libs
+          if [[ -f "${WEBOS_SYSROOT}/usr/lib/libSDL2-2.0.so.0" ]]; then
+            cp -L "${WEBOS_SYSROOT}/usr/lib/libSDL2-2.0.so.0" dist-bundled-libs/libSDL2-2.0.so.0
+          fi
           python3 packaging/webos/verify-binary.py \
             --binary target/armv7-unknown-linux-gnueabi/release/rusttwitch \
             --sysroot "${WEBOS_SYSROOT}" \
+            --bundled-lib-dir dist-bundled-libs \
             --json-out dist/webos-binary-metrics.json
       - name: Package & verify IPK
         env:
@@ -128,7 +186,7 @@ jobs:
           name: rusttwitch-webos-ipk
           path: dist/
       - name: Publish Versioned GitHub Release (SemVer + Changelog)
-        if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || github.event_name == 'workflow_dispatch'
+        if: github.event_name != 'pull_request' && ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || github.event_name == 'workflow_dispatch')
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_BUMP: ${{ github.event.inputs.bump || 'auto' }}
