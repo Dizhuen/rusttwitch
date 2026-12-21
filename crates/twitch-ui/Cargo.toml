@@ -1,0 +1,15 @@
+[package]
+name = "twitch-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+log.workspace = true
+twitch-core = { path = "../twitch-core" }
+twitch-render = { path = "../twitch-render" }
+twitch-types = { path = "../twitch-types" }
+
+[lints]
+workspace = true

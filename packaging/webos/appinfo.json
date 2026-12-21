@@ -1,0 +1,21 @@
+{
+  "id": "org.rusttwitch.app",
+  "version": "0.1.0",
+  "vendor": "RustTwitch Contributors",
+  "type": "native",
+  "main": "rusttwitch",
+  "title": "RustTwitch",
+  "icon": "icon80.png",
+  "largeIcon": "icon130.png",
+  "splashBackground": "splashBackground.png",
+  "iconColor": "#9146FF",
+  "bgColor": "#0E0E10",
+  "resolution": "1280x720",
+  "supportGIP": false,
+  "requiredPermissions": [
+    "time.query",
+    "activity.operation",
+    "media.operation",
+    "audio.operation"
+  ]
+}

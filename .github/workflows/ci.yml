@@ -1,0 +1,92 @@
+name: CI & LG webOS 3.5 Build
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  desktop-regression:
+    name: Desktop Format, Clippy & Workspace Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Clippy (desktop)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace unit tests
+        run: cargo test --workspace
+      - name: Binary self-test
+        run: cargo run --bin rusttwitch -- --self-test
+
+  webos-build-and-verify:
+    name: LG webOS 3.5 ARMv7 Build, 7-Gate Audit & IPK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.0
+          targets: armv7-unknown-linux-gnueabi
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install webOS CLI & asset tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq librsvg2-bin python3-pil binutils
+          npm install -g @webos-tools/cli@3.2.6
+      - name: Cache & install openlgtv/buildroot-nc4 SDK (2026.11-webos)
+        id: sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/webos-sdk
+          key: webos-sdk-2026.11-webos-${{ runner.os }}
+      - name: Setup webOS SDK
+        run: ./packaging/webos/setup-sdk.sh ~/.local/share/webos-sdk
+      - name: Check forbidden desktop crates in webOS feature graph
+        run: |
+          TREE="$(cargo tree -p twitch-app --target armv7-unknown-linux-gnueabi --no-default-features --features webos --prefix none)"
+          if echo "${TREE}" | grep -Eq '^(x11rb|zbus|zbus-secret-service-keyring-store|pipewire|fastframe-tray|keyring-core|eframe|rfd|winit|glutin|projectm-sys) v'; then
+            echo "Forbidden desktop crate leaked into webOS build!" >&2
+            exit 1
+          fi
+      - name: Clippy (ARMv7 webOS)
+        run: |
+          source packaging/webos/webos-env.sh ~/.local/share/webos-sdk
+          cargo clippy -p twitch-app --target armv7-unknown-linux-gnueabi --no-default-features --features webos -- -D warnings
+      - name: Build ARMv7 release binary
+        run: |
+          source packaging/webos/webos-env.sh ~/.local/share/webos-sdk
+          cargo build --release -p twitch-app --target armv7-unknown-linux-gnueabi --no-default-features --features webos
+      - name: 7-Gate ELF/ABI verification (verify-binary.py)
+        run: |
+          source packaging/webos/webos-env.sh ~/.local/share/webos-sdk
+          python3 packaging/webos/verify-binary.py \
+            --binary target/armv7-unknown-linux-gnueabi/release/rusttwitch \
+            --sysroot "${WEBOS_SYSROOT}" \
+            --readelf "${WEBOS_SDK}/bin/arm-webos-linux-gnueabi-readelf" \
+            --objdump "${WEBOS_SDK}/bin/arm-webos-linux-gnueabi-objdump"
+      - name: Package & verify IPK
+        run: |
+          source packaging/webos/webos-env.sh ~/.local/share/webos-sdk
+          ./packaging/webos/package-ipk.sh target/armv7-unknown-linux-gnueabi/release/rusttwitch dist
+          python3 packaging/webos/verify-ipk.py dist/org.rusttwitch.app_*.ipk
+          sha256sum dist/org.rusttwitch.app_*.ipk > dist/org.rusttwitch.app.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rusttwitch-webos-ipk
+          path: dist/

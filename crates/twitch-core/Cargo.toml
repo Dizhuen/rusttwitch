@@ -1,0 +1,19 @@
+[package]
+name = "twitch-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bitflags.workspace = true
+indexmap.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+twitch-types = { path = "../twitch-types" }
+
+[lints]
+workspace = true

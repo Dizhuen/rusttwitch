@@ -1,0 +1,6 @@
+/target
+/dist
+*.ipk
+*.sha256
+/packaging/webos/assets/*.png
+.DS_Store

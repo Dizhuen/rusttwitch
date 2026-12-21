@@ -1,0 +1,16 @@
+[package]
+name = "twitch-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+log.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+twitch-core = { path = "../twitch-core" }
+twitch-types = { path = "../twitch-types" }
+
+[lints]
+workspace = true

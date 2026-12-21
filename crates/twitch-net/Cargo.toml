@@ -1,0 +1,21 @@
+[package]
+name = "twitch-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+log.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+twitch-api-versions = { path = "../twitch-api-versions" }
+twitch-core = { path = "../twitch-core" }
+twitch-types = { path = "../twitch-types" }
+webpki-roots.workspace = true
+
+[lints]
+workspace = true

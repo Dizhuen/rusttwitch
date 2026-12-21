@@ -1,0 +1,13 @@
+[package]
+name = "twitch-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+twitch-api-versions = { path = "../twitch-api-versions" }
+
+[lints]
+workspace = true
