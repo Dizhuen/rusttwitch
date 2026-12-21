@@ -75,11 +75,11 @@ jobs:
       - name: 7-Gate ELF/ABI verification (verify-binary.py)
         run: |
           source packaging/webos/webos-env.sh ~/.local/share/webos-sdk
+          mkdir -p dist
           python3 packaging/webos/verify-binary.py \
             --binary target/armv7-unknown-linux-gnueabi/release/rusttwitch \
             --sysroot "${WEBOS_SYSROOT}" \
-            --readelf "${WEBOS_SDK}/bin/arm-webos-linux-gnueabi-readelf" \
-            --objdump "${WEBOS_SDK}/bin/arm-webos-linux-gnueabi-objdump"
+            --json-out dist/webos-binary-metrics.json
       - name: Package & verify IPK
         run: |
           source packaging/webos/webos-env.sh ~/.local/share/webos-sdk
