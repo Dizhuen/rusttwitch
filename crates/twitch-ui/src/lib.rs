@@ -1,3 +1,9 @@
+pub mod app_ui;
+pub use app_ui::{
+    AppUiState, FocusZone, NavTab, PreviewChatLine, RuntimeDiagnostics, StreamCard, UiAction,
+    UiOutcome, build_frame,
+};
+
 use std::collections::VecDeque;
 use twitch_types::WireChatMessage;
 

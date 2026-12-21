@@ -1,5 +1,25 @@
+pub mod draw;
+pub mod emote_pool;
 pub mod font_atlas;
 pub mod icon_atlas;
+pub mod pacing;
+pub mod shaders;
+pub mod software;
+
+pub use draw::{
+    BatchVert, ClipRect, Color, DrawBatch, DrawCmd, DrawList, DrawRun, LOGICAL_HEIGHT,
+    LOGICAL_WIDTH, Rect, ShaderKind, TextureRef, generate_circle_atlas_alpha, tessellate,
+};
+pub use emote_pool::{AtlasSlot, EmoteAtlasPool, EmoteDedupKey, MAX_UPLOADS_PER_FRAME};
+pub use pacing::{
+    DEFAULT_TARGET_FPS, FramePacer, FramePhaseProfiler, FramePhaseSample, IDLE_WAIT_TIMEOUT_MS,
+    OVER_16_6MS_THRESHOLD_US, ProfilerSummary,
+};
+pub use shaders::{
+    ALPHA_FRAG_GLSL100, BATCH_VERT_GLSL100, PAINT_PROG_FRAG_GLSL100, RGBA_FRAG_GLSL100,
+    SOLID_FRAG_GLSL100,
+};
+pub use software::{FRAME_H, FRAME_W, SoftwareRenderer, encode_png_rgba};
 
 /// VRAM budget constants for LG webOS 3.5 Mali-400 MP (RFD 0001 C3 & RFD 0003 P3-C3).
 pub const TOTAL_VRAM_BUDGET_BYTES: usize = 48 * 1024 * 1024;
@@ -7,6 +27,21 @@ pub const EMOTE_POOL_BYTES: usize = 15 * 1024 * 1024 + 768 * 1024; // 15.75 MiB
 pub const PAINT_LUT_BYTES: usize = 256 * 1024; // 0.25 MiB carved from 16.00 MiB pool
 pub const THUMBNAIL_LRU_BYTES: usize = 20 * 1024 * 1024; // 20.00 MiB
 pub const MALI_TILE_RESERVE_BYTES: usize = 471_040; // ~0.46 MiB untouched
+
+/// `u16`-indexed batch vertex limit for Mali-400 MP (no `GL_OES_element_index_uint`).
+pub const MAX_BATCH_VERTICES_U16: usize = 65_535;
+
+/// Translates desktop/GLES3 sized internal formats (`GL_RGBA8`, `GL_SRGB8_ALPHA8`)
+/// to OpenGL ES 2.0 unsized `GL_RGBA` (`0x1908`) per ES 2.0 §3.7.1.
+pub const fn translate_es2_internal_format(internal_format: u32) -> u32 {
+    const GL_RGBA: u32 = 0x1908;
+    const GL_RGBA8: u32 = 0x8058;
+    const GL_SRGB8_ALPHA8: u32 = 0x8C43;
+    match internal_format {
+        GL_RGBA8 | GL_SRGB8_ALPHA8 => GL_RGBA,
+        other => other,
+    }
+}
 
 /// Sanitizes GLSL ES 1.00 shaders for Mali-400 MP to avoid preprocessor error `P0001`
 /// (`#if defined(GL_FRAGMENT_PRECISION_HIGH) && GL_FRAGMENT_PRECISION_HIGH == 1`).
@@ -27,32 +62,6 @@ pub fn sanitize_gles100_shader_for_mali400(src: &str) -> String {
     out
 }
 
-/// GLSL ES 1.00 fragment shader for 7TV Paints using strict `GL_CLAMP_TO_EDGE` + `fract()`
-/// (no NPOT `GL_REPEAT`), straight alpha contract, and `u_bg_pos`/`u_bg_size`/`u_canvas_repeat`.
-pub const PAINT_PROG_FRAG_GLSL100: &str = r#"precision mediump float;
-uniform sampler2D u_glyph_tex;
-uniform sampler2D u_paint_lut;
-uniform vec2 u_bg_pos;
-uniform vec2 u_bg_size;
-uniform float u_canvas_repeat;
-varying vec2 v_glyph_uv;
-varying vec2 v_paint_uv;
-void main() {
-    float alpha = texture2D(u_glyph_tex, v_glyph_uv).a;
-    vec2 uv = (v_paint_uv - u_bg_pos) / max(u_bg_size, vec2(0.0001));
-    if (u_canvas_repeat > 0.5) {
-        uv = fract(uv);
-    } else {
-        uv = clamp(uv, 0.0, 1.0);
-    }
-    vec4 paint = texture2D(u_paint_lut, uv);
-    gl_FragColor = vec4(paint.rgb, paint.a * alpha);
-}
-"#;
-
-/// `u16`-indexed batch vertex limit for Mali-400 MP (no `GL_OES_element_index_uint`).
-pub const MAX_BATCH_VERTICES_U16: usize = 65_535;
-
 pub fn vram_pools_within_budget() -> bool {
     EMOTE_POOL_BYTES + PAINT_LUT_BYTES + THUMBNAIL_LRU_BYTES + MALI_TILE_RESERVE_BYTES
         <= TOTAL_VRAM_BUDGET_BYTES
@@ -68,6 +77,13 @@ mod tests {
         let fixed = sanitize_gles100_shader_for_mali400(bad);
         assert!(!fixed.contains("&&"));
         assert!(fixed.contains("#ifdef GL_FRAGMENT_PRECISION_HIGH"));
+    }
+
+    #[test]
+    fn es2_internal_format_shim_maps_sized_rgba() {
+        assert_eq!(translate_es2_internal_format(0x8058), 0x1908);
+        assert_eq!(translate_es2_internal_format(0x8C43), 0x1908);
+        assert_eq!(translate_es2_internal_format(0x1906), 0x1906);
     }
 
     #[test]

@@ -1,3 +1,8 @@
+#[cfg(unix)]
+pub mod gles2_renderer;
+#[cfg(unix)]
+pub use gles2_renderer::{GetProcAddrFn, Gles2Renderer, GpuRenderStats};
+
 use serde_json::json;
 use std::ffi::{CStr, CString, c_void};
 use std::os::raw::{c_char, c_float, c_int, c_uint};
@@ -260,6 +265,7 @@ pub struct WebOsWindow {
     quit_fn: unsafe extern "C" fn(),
     enable_screensaver_fn: Option<unsafe extern "C" fn()>,
     disable_screensaver_fn: Option<unsafe extern "C" fn()>,
+    gl_get_proc_address_fn: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
 }
 
 impl WebOsWindow {
@@ -354,6 +360,10 @@ impl WebOsWindow {
             let quit_fn = sym!("SDL_Quit", unsafe extern "C" fn());
             let enable_screensaver_fn = opt_sym!("SDL_EnableScreenSaver", unsafe extern "C" fn());
             let disable_screensaver_fn = opt_sym!("SDL_DisableScreenSaver", unsafe extern "C" fn());
+            let gl_get_proc_address_fn = opt_sym!(
+                "SDL_GL_GetProcAddress",
+                unsafe extern "C" fn(*const c_char) -> *mut c_void
+            );
             let set_hint = sym!(
                 "SDL_SetHint",
                 unsafe extern "C" fn(*const c_char, *const c_char) -> c_int
@@ -372,6 +382,7 @@ impl WebOsWindow {
             for (k, v) in [
                 ("SDL_WEBOS_ACCESS_POLICY_KEYS_BACK", "true"),
                 ("SDL_WEBOS_ACCESS_POLICY_KEYS_EXIT", "true"),
+                ("SDL_WEBOS_ACCESS_POLICY_RIBBON", "false"),
             ] {
                 let ck = CString::new(k).map_err(|e| e.to_string())?;
                 let cv = CString::new(v).map_err(|e| e.to_string())?;
@@ -429,6 +440,7 @@ impl WebOsWindow {
                 quit_fn,
                 enable_screensaver_fn,
                 disable_screensaver_fn,
+                gl_get_proc_address_fn,
             })
         }
     }
@@ -520,6 +532,12 @@ impl WebOsWindow {
         }
         std::thread::sleep(std::time::Duration::from_millis(timeout_ms.max(1) as u64));
         self.poll_event()
+    }
+
+    pub fn gl_get_proc_address_fn(
+        &self,
+    ) -> Option<unsafe extern "C" fn(*const c_char) -> *mut c_void> {
+        self.gl_get_proc_address_fn
     }
 
     pub fn swap_buffers(&mut self) {
