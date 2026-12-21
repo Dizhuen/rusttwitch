@@ -1,82 +1,30 @@
+pub mod boundaries;
+pub mod cancel;
+pub mod disk_cache;
+pub mod events;
+pub mod i18n;
 pub mod logger;
+pub mod paths;
+
+pub use cancel::CoopCancel;
+pub use disk_cache::{
+    DEFAULT_DISK_CACHE_BYTES, DiskCacheError, DiskCacheManager, MAX_DISK_CACHE_BYTES,
+    MIN_DISK_CACHE_BYTES,
+};
+pub use paths::{cache_dir, persistent_dir};
 
 use bitflags::bitflags;
 use indexmap::IndexMap;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::hash::Hash;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use thiserror::Error;
-use tokio::sync::watch;
 use twitch_types::{
-    ChannelLogin, SerializedSettingEntry, SerializedSettings, SevenTvConfigV1, WireChatMessage,
-    WireEmoteV3,
+    ChannelLogin, SerializedSettingEntry, SerializedSettings, SevenTvConfigV1, UPSTREAM_NS_KEYS_V1,
+    WireChatMessage, WireEmoteV3,
 };
-
-/// Returns a writable persistent directory for config, logs, and cache on LG webOS 3.5 and Linux.
-pub fn persistent_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        let p = PathBuf::from(xdg).join("rusttwitch");
-        if std::fs::create_dir_all(&p).is_ok() {
-            return p;
-        }
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        let p = PathBuf::from(home).join(".config").join("rusttwitch");
-        if std::fs::create_dir_all(&p).is_ok() {
-            return p;
-        }
-    }
-    let webos_fallback = PathBuf::from("/media/developer/temp/webosbrew/org.rusttwitch.app");
-    if Path::new("/media/developer").exists() && std::fs::create_dir_all(&webos_fallback).is_ok() {
-        return webos_fallback;
-    }
-    let tmp = std::env::temp_dir().join("rusttwitch");
-    let _ = std::fs::create_dir_all(&tmp);
-    tmp
-}
-
-/// Fan-in cooperative cancellation handle (Oxide RFD 400).
-#[derive(Clone)]
-pub struct CoopCancel {
-    tx: Arc<watch::Sender<bool>>,
-    rx: watch::Receiver<bool>,
-}
-
-impl CoopCancel {
-    pub fn new() -> Self {
-        let (tx, rx) = watch::channel(false);
-        Self {
-            tx: Arc::new(tx),
-            rx,
-        }
-    }
-
-    pub fn trigger(&self) {
-        let _ = self.tx.send(true);
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        *self.rx.borrow()
-    }
-
-    pub async fn wait(&mut self) {
-        if !*self.rx.borrow() {
-            let _ = self.rx.changed().await;
-        }
-    }
-}
-
-impl Default for CoopCancel {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 /// Byte-bounded LRU cache for RAM/VRAM pools (RFD 0001 C5.3).
 pub struct ByteBoundedLru<K, V> {
@@ -167,13 +115,7 @@ bitflags! {
     }
 }
 
-pub const UPSTREAM_NON_SERIALIZABLE_KEYS: [&str; 5] = [
-    "app.7tv.token",
-    "ui.emote_menu.usage",
-    "ui.emote_menu.collapsed_sets",
-    "chat.font-april-fools-dismissed",
-    "chat.font-april-fools-2026-dismissed",
-];
+pub const UPSTREAM_NON_SERIALIZABLE_KEYS: [&str; 5] = UPSTREAM_NS_KEYS_V1;
 
 #[derive(Debug, Error)]
 pub enum ConfigExportError {
@@ -274,11 +216,23 @@ mod tests {
             ),
             Err(ConfigExportError::UnknownConstructor(_, _))
         ));
-        let ok = parse_serialized_settings(
+        assert!(matches!(
+            parse_serialized_settings(
+                r#"{"settings":[{"key":"x","type":"object","value":[],"timestamp":1,"constructorName":"WeakMap"}]}"#
+            ),
+            Err(ConfigExportError::UnknownConstructor(_, _))
+        ));
+        let ok_set = parse_serialized_settings(
             r#"{"settings":[{"key":"ui.emote_menu.favorites","type":"object","value":["id1"],"timestamp":1,"constructorName":"Set"}]}"#,
         )
         .expect("valid Set");
-        assert_eq!(ok.settings.len(), 1);
+        assert_eq!(ok_set.settings.len(), 1);
+
+        let ok_map = parse_serialized_settings(
+            r#"{"settings":[{"key":"highlights.custom","type":"object","value":[],"timestamp":1,"constructorName":"Map"}]}"#,
+        )
+        .expect("valid Map");
+        assert_eq!(ok_map.settings.len(), 1);
     }
 
     #[test]
@@ -288,7 +242,30 @@ mod tests {
             assert!(is_excluded_from_export(k));
         }
         assert!(is_excluded_from_export("commands.song.oauth"));
+        assert!(is_excluded_from_export("rusttwitch.spam.bypass_char"));
         assert!(!is_excluded_from_export("ui.emote_menu.favorites"));
         assert!(!is_excluded_from_export("highlights.custom"));
+    }
+
+    #[test]
+    fn persistent_and_cache_dirs_respect_env_overrides() {
+        let base =
+            std::env::temp_dir().join(format!("rusttwitch_paths_test_{}", std::process::id()));
+        let data = base.join("data_dir");
+        let cache = base.join("cache_dir");
+        // SAFETY: isolated test uses unique env vars not read concurrently in this crate's tests.
+        unsafe {
+            std::env::set_var("RUSTTWITCH_DATA_DIR", &data);
+            std::env::set_var("RUSTTWITCH_CACHE_DIR", &cache);
+        }
+        assert_eq!(persistent_dir(), data);
+        assert_eq!(cache_dir(), cache);
+        assert!(data.is_dir());
+        assert!(cache.is_dir());
+        unsafe {
+            std::env::remove_var("RUSTTWITCH_DATA_DIR");
+            std::env::remove_var("RUSTTWITCH_CACHE_DIR");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
