@@ -1,3 +1,4 @@
+pub use twitch_api_versions::latest::auth::*;
 pub use twitch_api_versions::latest::chat::*;
 pub use twitch_api_versions::latest::gql::*;
 pub use twitch_api_versions::latest::helix::*;
