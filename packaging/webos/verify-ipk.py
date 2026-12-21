@@ -21,7 +21,7 @@ def main() -> int:
     if len(sys.argv) != 2:
         print(f"Usage: {sys.argv[0]} <path/to/org.rusttwitch.app_*.ipk>", file=sys.stderr)
         return 2
-    ipk = Path(sys.argv[1])
+    ipk = Path(sys.argv[1]).resolve()
     if not ipk.is_file():
         print(f"FAIL: IPK not found: {ipk}", file=sys.stderr)
         return 1
