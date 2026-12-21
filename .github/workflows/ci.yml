@@ -36,27 +36,27 @@ jobs:
           toolchain: 1.98.0
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Install Python Pillow for atlas checks
+      - name: Install Python Pillow & DejaVu fonts for atlas checks
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq python3-pil
+          sudo apt-get install -y -qq python3-pil fonts-dejavu-core
       - name: Python script syntax checks
         run: |
-          python3 -m py_compile \
+          PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile \
             scripts/gen_font_atlas.py \
             scripts/gen_icon_atlas.py \
             packaging/webos/verify-ipk.py \
             packaging/webos/verify-binary.py \
             scripts/compute_release_version.py
       - name: Release version script self-test
-        run: python3 scripts/compute_release_version.py --self-test
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/compute_release_version.py --self-test
       - name: Icon atlas freshness check & CLI smoke tests
         run: |
-          python3 scripts/gen_icon_atlas.py --check
-          python3 scripts/gen_font_atlas.py --help
-          python3 scripts/gen_font_atlas.py --out /tmp/ci_font_atlas_smoke.rs
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/gen_icon_atlas.py --check
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/gen_font_atlas.py --help
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/gen_font_atlas.py --out /tmp/ci_font_atlas_smoke.rs
           rm -f /tmp/ci_font_atlas_smoke.rs
-          python3 packaging/webos/verify-ipk.py --help
+          PYTHONDONTWRITEBYTECODE=1 python3 packaging/webos/verify-ipk.py --help
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Clippy (desktop)
@@ -106,17 +106,34 @@ jobs:
           import re, subprocess, sys
           from pathlib import Path
 
+          RAW_RE = re.compile(
+              r'(?:pub(?:\([^)]*\))?\s+)?const\s+(\w+_(FRAG|VERT)_GLSL100)\s*:\s*&str\s*=\s*r(#+)"(.*?)"\3\s*;',
+              re.S,
+          )
+          STR_RE = re.compile(
+              r'(?:pub(?:\([^)]*\))?\s+)?const\s+(\w+_(FRAG|VERT)_GLSL100)\s*:\s*&str\s*=\s*"((?:\\.|[^"\\])*)"\s*;',
+              re.S,
+          )
+
           found = 0
           for rs in sorted(Path("crates").rglob("*.rs")):
               src = rs.read_text(encoding="utf-8")
-              for m in re.finditer(r'pub const (\w+_(FRAG|VERT)_GLSL100): &str = r#"(.*?)"#;', src, re.S):
-                  name, kind, body = m.group(1), m.group(2), m.group(3)
+              matches = []
+              for m in RAW_RE.finditer(src):
+                  matches.append((m.group(1), m.group(2), m.group(4)))
+              for m in STR_RE.finditer(src):
+                  unesc = bytes(m.group(3), "utf-8").decode("unicode_escape")
+                  matches.append((m.group(1), m.group(2), unesc))
+              for name, kind, body in matches:
                   found += 1
                   assert "#version 300" not in body, f"{name}: forbidden #version 300"
-                  assert "GL_FRAGMENT_PRECISION_HIGH &&" not in body, f"{name}: Mali-400 P0001 pattern"
+                  assert not any(
+                      "GL_FRAGMENT_PRECISION_HIGH" in ln and "&&" in ln
+                      for ln in body.splitlines()
+                  ), f"{name}: Mali-400 P0001 pattern"
                   assert "#define GL_" not in body, f"{name}: forbidden #define GL_*"
                   stage = "frag" if kind == "FRAG" else "vert"
-                  shader = "#version 100\n" + body
+                  shader = body if body.lstrip().startswith("#version") else "#version 100\n" + body
                   res = subprocess.run(
                       ["glslangValidator", "--stdin", "-S", stage],
                       input=shader,
@@ -140,7 +157,7 @@ jobs:
       - name: Check forbidden desktop crates in webOS feature graph
         run: |
           TREE="$(cargo tree -p twitch-app --target armv7-unknown-linux-gnueabi --no-default-features --features webos --prefix none)"
-          if echo "${TREE}" | grep -Eq '^(x11rb|zbus|zbus-secret-service-keyring-store|pipewire|fastframe-tray|keyring-core|eframe|rfd|winit|glutin|projectm-sys) v'; then
+          if echo "${TREE}" | grep -Eq '^(x11rb|zbus|zbus-secret-service-keyring-store|pipewire|fastframe-tray|keyring-core|eframe|egui|rfd|winit|glutin|projectm-sys) v'; then
             echo "Forbidden desktop crate leaked into webOS build!" >&2
             exit 1
           fi
@@ -165,9 +182,11 @@ jobs:
         run: |
           source packaging/webos/webos-env.sh ~/.local/share/webos-sdk
           mkdir -p dist dist-bundled-libs
-          if [[ -f "${WEBOS_SYSROOT}/usr/lib/libSDL2-2.0.so.0" ]]; then
-            cp -L "${WEBOS_SYSROOT}/usr/lib/libSDL2-2.0.so.0" dist-bundled-libs/libSDL2-2.0.so.0
+          if [[ ! -f "${WEBOS_SYSROOT}/usr/lib/libSDL2-2.0.so.0" ]]; then
+            echo "Error: required libSDL2-2.0.so.0 not found at ${WEBOS_SYSROOT}/usr/lib/libSDL2-2.0.so.0" >&2
+            exit 1
           fi
+          cp -L "${WEBOS_SYSROOT}/usr/lib/libSDL2-2.0.so.0" dist-bundled-libs/libSDL2-2.0.so.0
           python3 packaging/webos/verify-binary.py \
             --binary target/armv7-unknown-linux-gnueabi/release/rusttwitch \
             --sysroot "${WEBOS_SYSROOT}" \

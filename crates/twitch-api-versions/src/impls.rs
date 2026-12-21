@@ -853,7 +853,11 @@ impl SevenTvConfigV1 {
         for item in &payload.settings {
             let v = &item.value;
             match item.key.as_str() {
-                "app.version" => self.app_version = v.as_str().map(str::to_owned),
+                "app.version" => {
+                    if let Some(s) = v.as_str() {
+                        self.app_version = Some(s.to_owned());
+                    }
+                }
                 // Hardened / non-serializable keys are ignored on import into SevenTvConfigV1 JSON.
                 "app.7tv.token"
                 | "commands.song.oauth"
@@ -903,12 +907,18 @@ impl SevenTvConfigV1 {
                 }
                 "chat.emote_margin" => {
                     if let Some(n) = v.as_f64() {
-                        self.emote_margin_rem = n as f32;
+                        let f = n as f32;
+                        if f.is_finite() {
+                            self.emote_margin_rem = f;
+                        }
                     }
                 }
                 "chat.emote_scale" => {
                     if let Some(n) = v.as_f64() {
-                        self.emote_scale = n as f32;
+                        let f = n as f32;
+                        if f.is_finite() {
+                            self.emote_scale = f;
+                        }
                     }
                 }
                 "ui.emote_menu.default_tab" => {
@@ -932,8 +942,10 @@ impl SevenTvConfigV1 {
                     }
                 }
                 "vanity.paints_drop_shadows" => {
-                    if let Some(n) = v.as_u64() {
-                        self.paints_drop_shadows = n as u8;
+                    if let Some(n) = v.as_u64()
+                        && let Ok(val) = u8::try_from(n)
+                    {
+                        self.paints_drop_shadows = val;
                     }
                 }
                 "general.autoclaim.channel_points" => {
@@ -982,8 +994,10 @@ impl SevenTvConfigV1 {
                     }
                 }
                 "player.action_onclick" => {
-                    if let Some(n) = v.as_u64() {
-                        self.player_onclick_action = n as u8;
+                    if let Some(n) = v.as_u64()
+                        && let Ok(val) = u8::try_from(n)
+                    {
+                        self.player_onclick_action = val;
                     }
                 }
                 "ui.sidebar_previews" => {
@@ -997,8 +1011,10 @@ impl SevenTvConfigV1 {
                     }
                 }
                 "chat_input.autocomplete.colon" => {
-                    if let Some(n) = v.as_u64() {
-                        self.ac_colon = n as u8;
+                    if let Some(n) = v.as_u64()
+                        && let Ok(val) = u8::try_from(n)
+                    {
+                        self.ac_colon = val;
                     } else if let Some(b) = v.as_bool() {
                         self.ac_colon = u8::from(b);
                     }
@@ -1009,8 +1025,10 @@ impl SevenTvConfigV1 {
                     }
                 }
                 "chat_input.autocomplete.colon.mode" => {
-                    if let Some(n) = v.as_u64() {
-                        self.ac_colon_mode = n as u8;
+                    if let Some(n) = v.as_u64()
+                        && let Ok(val) = u8::try_from(n)
+                    {
+                        self.ac_colon_mode = val;
                     }
                 }
                 "chat_input.autocomplete.carousel" => {
@@ -1024,8 +1042,10 @@ impl SevenTvConfigV1 {
                     }
                 }
                 "chat_input.autocomplete.carousel.mode" => {
-                    if let Some(n) = v.as_u64() {
-                        self.ac_carousel_mode = n as u8;
+                    if let Some(n) = v.as_u64()
+                        && let Ok(val) = u8::try_from(n)
+                    {
+                        self.ac_carousel_mode = val;
                     }
                 }
                 "chat_input.autocomplete.chatters" => {
@@ -1094,23 +1114,31 @@ impl SevenTvConfigV1 {
                     }
                 }
                 "chat.slash_me_style" => {
-                    if let Some(n) = v.as_u64() {
-                        self.slash_me_style = n as u8;
+                    if let Some(n) = v.as_u64()
+                        && let Ok(val) = u8::try_from(n)
+                    {
+                        self.slash_me_style = val;
                     }
                 }
                 "chat.message_batch_duration" => {
-                    if let Some(n) = v.as_u64() {
-                        self.msg_batch_ms = n as u32;
+                    if let Some(n) = v.as_u64()
+                        && let Ok(val) = u32::try_from(n)
+                    {
+                        self.msg_batch_ms = val;
                     }
                 }
                 "chat.smooth_scroll_duration" => {
-                    if let Some(n) = v.as_u64() {
-                        self.smooth_scroll_ms = n as u32;
+                    if let Some(n) = v.as_u64()
+                        && let Ok(val) = u32::try_from(n)
+                    {
+                        self.smooth_scroll_ms = val;
                     }
                 }
                 "chat.line_limit" => {
-                    if let Some(n) = v.as_u64() {
-                        self.chat_line_limit = n as u32;
+                    if let Some(n) = v.as_u64()
+                        && let Ok(val) = u32::try_from(n)
+                    {
+                        self.chat_line_limit = val;
                     }
                 }
                 "ui.compact_tooltips" => {
@@ -1119,23 +1147,31 @@ impl SevenTvConfigV1 {
                     }
                 }
                 "chat.padding" => {
-                    if let Some(n) = v.as_u64() {
-                        self.chat_padding = n as u8;
+                    if let Some(n) = v.as_u64()
+                        && let Ok(val) = u8::try_from(n)
+                    {
+                        self.chat_padding = val;
                     }
                 }
                 "chat.font_size" => {
-                    if let Some(n) = v.as_u64() {
-                        self.chat_font_size_px = n as u8;
+                    if let Some(n) = v.as_u64()
+                        && let Ok(val) = u8::try_from(n)
+                    {
+                        self.chat_font_size_px = val;
                     }
                 }
                 "chat.colored_mentions" => {
-                    if let Some(n) = v.as_u64() {
-                        self.colored_mentions = n as u8;
+                    if let Some(n) = v.as_u64()
+                        && let Ok(val) = u8::try_from(n)
+                    {
+                        self.colored_mentions = val;
                     }
                 }
                 "chat.deleted_messages" => {
-                    if let Some(n) = v.as_u64() {
-                        self.deleted_msg_style = n as u8;
+                    if let Some(n) = v.as_u64()
+                        && let Ok(val) = u8::try_from(n)
+                    {
+                        self.deleted_msg_style = val;
                     }
                 }
                 "chat.timestamp_with_seconds" => {
@@ -1220,18 +1256,24 @@ impl SevenTvConfigV1 {
                     }
                 }
                 "highlights.sound_volume" => {
-                    if let Some(n) = v.as_u64() {
-                        self.hl_sound_volume = n as u8;
+                    if let Some(n) = v.as_u64()
+                        && let Ok(val) = u8::try_from(n)
+                    {
+                        self.hl_sound_volume = val;
                     }
                 }
                 "highlights.display_style" => {
-                    if let Some(n) = v.as_u64() {
-                        self.hl_display_style = n as u8;
+                    if let Some(n) = v.as_u64()
+                        && let Ok(val) = u8::try_from(n)
+                    {
+                        self.hl_display_style = val;
                     }
                 }
                 "highlights.opacity" => {
-                    if let Some(n) = v.as_u64() {
-                        self.hl_opacity_pct = n as u8;
+                    if let Some(n) = v.as_u64()
+                        && let Ok(val) = u8::try_from(n)
+                    {
+                        self.hl_opacity_pct = val;
                     }
                 }
                 "chat.hide_bits_balance" => {
@@ -1365,8 +1407,10 @@ impl SevenTvConfigV1 {
                     }
                 }
                 "layout.hide_whispers" => {
-                    if let Some(n) = v.as_u64() {
-                        self.hide_whispers_mode = n as u8;
+                    if let Some(n) = v.as_u64()
+                        && let Ok(val) = u8::try_from(n)
+                    {
+                        self.hide_whispers_mode = val;
                     }
                 }
                 "layout.hide_stories" => {

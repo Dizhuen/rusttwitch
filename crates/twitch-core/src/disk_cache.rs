@@ -8,6 +8,7 @@ use thiserror::Error;
 pub const DEFAULT_DISK_CACHE_BYTES: usize = 128 * 1024 * 1024; // 128 MiB
 pub const MIN_DISK_CACHE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 pub const MAX_DISK_CACHE_BYTES: usize = 512 * 1024 * 1024; // 512 MiB
+const MAX_KEY_PREFIX_BYTES: usize = 120;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -24,6 +25,15 @@ pub enum DiskCacheError {
 struct CacheEntry {
     filename: String,
     size: usize,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// Ephemeral atomic disk cache manager with 50% emergency eviction (RFD 0001 C5.3).
@@ -74,7 +84,10 @@ impl DiskCacheManager {
         self.entries.len()
     }
 
-    /// Rejects path traversal attempts and produces a safe flat filename for `key`.
+    /// Rejects path traversal attempts and produces a collision-free, length-bounded filename.
+    ///
+    /// Distinct keys with punctuation (e.g. `"emote:123"` vs `"emote?123"`) and long keys
+    /// (> 255 bytes) map to unique names via a deterministic 64-bit FNV-1a hex suffix.
     pub fn sanitize_key(key: &str) -> Result<String, DiskCacheError> {
         if key.is_empty()
             || key == "."
@@ -83,21 +96,26 @@ impl DiskCacheManager {
             || key.contains('/')
             || key.contains('\\')
             || key.contains('\0')
+            || key.starts_with('.')
         {
             return Err(DiskCacheError::InvalidKey(key.to_owned()));
         }
-        let mut out = String::with_capacity(key.len());
+        let mut prefix = String::with_capacity(key.len().min(MAX_KEY_PREFIX_BYTES));
         for ch in key.chars() {
+            if prefix.len() >= MAX_KEY_PREFIX_BYTES {
+                break;
+            }
             if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
-                out.push(ch);
+                prefix.push(ch);
             } else {
-                out.push('_');
+                prefix.push('_');
             }
         }
-        if out.is_empty() || out.starts_with('.') {
+        if prefix.is_empty() || prefix.starts_with('.') {
             return Err(DiskCacheError::InvalidKey(key.to_owned()));
         }
-        Ok(out)
+        let hash = fnv1a_64(key.as_bytes());
+        Ok(format!("{prefix}_{hash:016x}"))
     }
 
     fn scan_existing(&mut self) {
@@ -110,7 +128,9 @@ impl DiskCacheManager {
             if name.starts_with('.') || name.ends_with(".tmp") {
                 continue;
             }
-            if let Ok(meta) = entry.metadata()
+            // Use symlink_metadata so symlinks are skipped and never counted or followed.
+            if let Ok(meta) = fs::symlink_metadata(entry.path())
+                && !meta.file_type().is_symlink()
                 && meta.is_file()
             {
                 let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
@@ -132,6 +152,9 @@ impl DiskCacheManager {
 
     /// Writes `data` atomically (`tmp -> sync_all -> rename`), evicting oldest entries down to
     /// 50% of `max_bytes` if inserting would exceed the cap.
+    ///
+    /// In-memory index and accounting are only updated after the temp write, sync, and rename
+    /// succeed so I/O failures leave existing entries consistent.
     pub fn put(&mut self, key: &str, data: &[u8]) -> Result<PathBuf, DiskCacheError> {
         let safe = Self::sanitize_key(key)?;
         if data.len() > self.max_bytes {
@@ -142,30 +165,40 @@ impl DiskCacheManager {
         }
         fs::create_dir_all(&self.root)?;
 
-        if let Some(prev) = self.entries.shift_remove(&safe) {
-            self.used_bytes = self.used_bytes.saturating_sub(prev.size);
-        }
-
-        if self.used_bytes.saturating_add(data.len()) > self.max_bytes {
-            let target = self.max_bytes / 2;
-            self.evict_until(target, data.len());
-        }
-
+        // Write and sync the temp file BEFORE mutating in-memory accounting or evicting prev.
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = self
             .root
             .join(format!(".{safe}.{}.{seq}.tmp", std::process::id()));
         let final_path = self.root.join(&safe);
-        {
+        let write_res = (|| -> Result<(), std::io::Error> {
             let mut f = File::create(&tmp_path)?;
             f.write_all(data)?;
             f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(DiskCacheError::Io(e));
         }
+
+        let prev_size = self.entries.get(&safe).map(|e| e.size).unwrap_or(0);
+        let projected_without_prev = self.used_bytes.saturating_sub(prev_size);
+        let needs_evict = projected_without_prev.saturating_add(data.len()) > self.max_bytes;
+
         if let Err(e) = fs::rename(&tmp_path, &final_path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(DiskCacheError::Io(e));
         }
 
+        // Rename succeeded — now commit index update and run emergency eviction if needed.
+        if let Some(prev) = self.entries.shift_remove(&safe) {
+            self.used_bytes = self.used_bytes.saturating_sub(prev.size);
+        }
+        if needs_evict {
+            let target = self.max_bytes / 2;
+            self.evict_until(target, data.len());
+        }
         self.used_bytes = self.used_bytes.saturating_add(data.len());
         self.entries.insert(
             safe.clone(),
@@ -266,6 +299,67 @@ mod tests {
                 Err(DiskCacheError::InvalidKey(_))
             ));
             assert!(matches!(mgr.get(bad), Err(DiskCacheError::InvalidKey(_))));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn punctuation_keys_do_not_collide_and_long_keys_succeed() {
+        let dir = temp_cache_dir("collision");
+        let mut mgr = DiskCacheManager::with_test_limit(&dir, 4096);
+        mgr.put("emote:123", b"colon").unwrap();
+        mgr.put("emote?123", b"query").unwrap();
+        assert_eq!(
+            mgr.get("emote:123").unwrap().as_deref(),
+            Some(&b"colon"[..])
+        );
+        assert_eq!(
+            mgr.get("emote?123").unwrap().as_deref(),
+            Some(&b"query"[..])
+        );
+
+        let long_a = format!("{}a", "x".repeat(300));
+        let long_b = format!("{}b", "x".repeat(300));
+        mgr.put(&long_a, b"long_a").unwrap();
+        mgr.put(&long_b, b"long_b").unwrap();
+        assert_eq!(mgr.get(&long_a).unwrap().as_deref(), Some(&b"long_a"[..]));
+        assert_eq!(mgr.get(&long_b).unwrap().as_deref(), Some(&b"long_b"[..]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_overwrite_preserves_existing_entry_and_leaves_no_tmp() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_cache_dir("readonly");
+        let mut mgr = DiskCacheManager::with_test_limit(&dir, 1024);
+        mgr.put("keep_me", b"original_data").unwrap();
+        assert_eq!(mgr.used_bytes(), 13);
+
+        let orig_perms = fs::metadata(&dir).unwrap().permissions();
+        let mut ro = orig_perms.clone();
+        ro.set_mode(0o555);
+        fs::set_permissions(&dir, ro).unwrap();
+
+        let overwrite_res = mgr.put("keep_me", b"new_data_attempt");
+        // Restore permissions so cleanup works regardless of assertion outcome.
+        fs::set_permissions(&dir, orig_perms).unwrap();
+
+        // When running as root, chmod 0o555 still allows writes; only assert failure path if it errored.
+        if overwrite_res.is_err() {
+            assert_eq!(mgr.used_bytes(), 13);
+            assert_eq!(mgr.entry_count(), 1);
+            assert_eq!(
+                mgr.get("keep_me").unwrap().as_deref(),
+                Some(&b"original_data"[..])
+            );
+            let tmp_count = fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .count();
+            assert_eq!(tmp_count, 0);
         }
         let _ = fs::remove_dir_all(&dir);
     }

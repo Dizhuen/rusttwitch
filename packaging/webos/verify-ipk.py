@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 APP_ID = "org.rusttwitch.app"
 BIN_NAME = "rusttwitch"
@@ -50,6 +51,7 @@ EXPECTED_PNG_SIZES = {
     "icon130.png": (130, 130),
     "splashBackground.png": (1920, 1080),
 }
+RESOLUTION_RE = re.compile(r"^\d+x\d+$")
 
 
 def fail(msg: str) -> None:
@@ -57,8 +59,37 @@ def fail(msg: str) -> None:
     raise SystemExit(1)
 
 
-def normalize_tar_path(name: str) -> str:
-    return name.lstrip("./").rstrip("/")
+def validate_tar_member(member: tarfile.TarInfo, archive_name: str) -> str:
+    raw = member.name
+    if "\x00" in raw:
+        fail(f"{archive_name}: NUL byte in member name {raw!r}")
+    if raw.startswith("/"):
+        fail(f"{archive_name}: absolute path forbidden: {raw!r}")
+    if "\\" in raw:
+        fail(f"{archive_name}: backslash path separator forbidden: {raw!r}")
+    if ".." in PurePosixPath(raw).parts:
+        fail(f"{archive_name}: path traversal component '..' forbidden: {raw!r}")
+    if member.issym() or member.islnk():
+        fail(f"{archive_name}: symlink/hardlink member forbidden: {raw!r}")
+    # Strip leading "./" and trailing "/" only after validating the raw name above.
+    norm = raw
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.rstrip("/")
+    return norm
+
+
+def validate_rel_asset_path(rel: object, field_name: str) -> str:
+    if not isinstance(rel, str) or not rel.strip():
+        fail(f"appinfo.{field_name} must be a non-empty string, got {rel!r}")
+    if "\x00" in rel:
+        fail(f"appinfo.{field_name} contains NUL byte: {rel!r}")
+    if rel.startswith("/") or "\\" in rel:
+        fail(f"appinfo.{field_name} must be a clean relative path: {rel!r}")
+    parts = PurePosixPath(rel).parts
+    if not parts or ".." in parts:
+        fail(f"appinfo.{field_name} contains invalid path segment: {rel!r}")
+    return rel
 
 
 def check_arm32_elf(data: bytes, label: str) -> None:
@@ -83,6 +114,15 @@ def parse_control(text: str) -> dict[str, str]:
         key, val = raw_line.split(":", 1)
         fields[key.strip()] = val.strip()
     return fields
+
+
+def read_regular_file(tar: tarfile.TarFile, member: tarfile.TarInfo, label: str) -> bytes:
+    if not member.isfile():
+        fail(f"{label} is not a regular file")
+    stream = tar.extractfile(member)
+    if stream is None:
+        fail(f"{label} could not be extracted")
+    return stream.read()
 
 
 def check_png_size(png_bytes: bytes, png_name: str, expected_size: tuple[int, int]) -> None:
@@ -124,12 +164,12 @@ def verify_ipk(ipk_path: Path) -> None:
         with tarfile.open(tmp / "control.tar.gz", "r:gz") as ctar:
             ctrl_member = None
             for m in ctar.getmembers():
-                if normalize_tar_path(m.name) == "control" and m.isfile():
+                norm = validate_tar_member(m, "control.tar.gz")
+                if norm == "control" and m.isfile():
                     ctrl_member = m
-                    break
             if ctrl_member is None:
                 fail(f"control file missing from control.tar.gz: {ctar.getnames()}")
-            ctrl_bytes = ctar.extractfile(ctrl_member).read()  # type: ignore[union-attr]
+            ctrl_bytes = read_regular_file(ctar, ctrl_member, "control.tar.gz:control")
             ctrl = parse_control(ctrl_bytes.decode("utf-8"))
 
         for req in REQUIRED_CONTROL_FIELDS:
@@ -154,7 +194,7 @@ def verify_ipk(ipk_path: Path) -> None:
         with tarfile.open(tmp / "data.tar.gz", "r:gz") as dtar:
             members_by_path: dict[str, tarfile.TarInfo] = {}
             for m in dtar.getmembers():
-                norm = normalize_tar_path(m.name)
+                norm = validate_tar_member(m, "data.tar.gz")
                 if norm:
                     members_by_path[norm] = m
 
@@ -166,7 +206,9 @@ def verify_ipk(ipk_path: Path) -> None:
             if PKG_INFO_PATH not in members_by_path or not members_by_path[PKG_INFO_PATH].isfile():
                 fail(f"missing {PKG_INFO_PATH} in data.tar.gz (required by webOS appinstalld2)")
             pkginfo = json.loads(
-                dtar.extractfile(members_by_path[PKG_INFO_PATH]).read().decode("utf-8")  # type: ignore[union-attr]
+                read_regular_file(dtar, members_by_path[PKG_INFO_PATH], PKG_INFO_PATH).decode(
+                    "utf-8"
+                )
             )
             if pkginfo.get("id") != APP_ID:
                 fail(f"packageinfo.json id={pkginfo.get('id')!r}, expected {APP_ID!r}")
@@ -177,10 +219,10 @@ def verify_ipk(ipk_path: Path) -> None:
                 )
 
             appinfo_path = f"{APP_PREFIX}/appinfo.json"
-            if appinfo_path not in members_by_path:
+            if appinfo_path not in members_by_path or not members_by_path[appinfo_path].isfile():
                 fail(f"missing {appinfo_path} in data.tar.gz")
 
-            appinfo_raw = dtar.extractfile(members_by_path[appinfo_path]).read()  # type: ignore[union-attr]
+            appinfo_raw = read_regular_file(dtar, members_by_path[appinfo_path], appinfo_path)
             appinfo = json.loads(appinfo_raw.decode("utf-8"))
 
             for field in REQUIRED_APPINFO_FIELDS:
@@ -190,23 +232,42 @@ def verify_ipk(ipk_path: Path) -> None:
                 fail("deprecated disableBackHistoryAPI is forbidden in appinfo.json")
             if appinfo["id"] != APP_ID:
                 fail(f"appinfo id={appinfo['id']!r}, expected {APP_ID!r}")
+            if pkginfo.get("id") != appinfo["id"]:
+                fail(
+                    f"id mismatch: packageinfo.json={pkginfo.get('id')!r} "
+                    f"vs appinfo.json={appinfo['id']!r}"
+                )
             if appinfo["version"] != ctrl["Version"]:
                 fail(
                     f"version mismatch: appinfo={appinfo['version']!r} vs control={ctrl['Version']!r}"
                 )
+            if not isinstance(appinfo["vendor"], str) or not appinfo["vendor"].strip():
+                fail(f"appinfo vendor must be a non-empty string, got {appinfo['vendor']!r}")
             if appinfo["type"] != "native":
                 fail(f"appinfo type={appinfo['type']!r}, expected 'native'")
             if appinfo["main"] != BIN_NAME:
                 fail(f"appinfo main={appinfo['main']!r}, expected direct native ELF {BIN_NAME!r}")
             if (
+                not isinstance(appinfo["resolution"], str)
+                or not RESOLUTION_RE.match(appinfo["resolution"])
+            ):
+                fail(
+                    f"appinfo resolution must match WxH digits, got {appinfo['resolution']!r}"
+                )
+            if not isinstance(appinfo["supportGIP"], bool):
+                fail(
+                    f"appinfo supportGIP must be a boolean, got {type(appinfo['supportGIP']).__name__}"
+                )
+            if (
                 not isinstance(appinfo["requiredPermissions"], list)
                 or not appinfo["requiredPermissions"]
+                or not all(isinstance(p, str) and p.strip() for p in appinfo["requiredPermissions"])
             ):
-                fail("appinfo requiredPermissions must be a non-empty list")
+                fail("appinfo requiredPermissions must be a non-empty list of non-empty strings")
 
-            # Check main, icon, largeIcon, splashBackground exist in data.tar.gz
+            # Check main, icon, largeIcon, splashBackground are clean relative paths & exist
             for ref_key in ("main", "icon", "largeIcon", "splashBackground"):
-                rel = appinfo[ref_key]
+                rel = validate_rel_asset_path(appinfo[ref_key], ref_key)
                 full = f"{APP_PREFIX}/{rel}"
                 if full not in members_by_path or not members_by_path[full].isfile():
                     fail(f"appinfo {ref_key}={rel!r} missing in data.tar.gz at {full}")
@@ -216,26 +277,31 @@ def verify_ipk(ipk_path: Path) -> None:
             mode = members_by_path[bin_path].mode
             if (mode & 0o111) == 0:
                 fail(f"{bin_path} is not executable (mode={oct(mode)})")
-            bin_bytes = dtar.extractfile(members_by_path[bin_path]).read()  # type: ignore[union-attr]
+            bin_bytes = read_regular_file(dtar, members_by_path[bin_path], bin_path)
             check_arm32_elf(bin_bytes, BIN_NAME)
 
-            # Check bundled libSDL2-2.0.so.0 if present
+            # Mandatory lib/libSDL2-2.0.so.0 check (matches donor spotifast verify-ipk.py)
             sdl2_path = f"{APP_PREFIX}/lib/libSDL2-2.0.so.0"
-            if sdl2_path in members_by_path:
-                sdl2_bytes = dtar.extractfile(members_by_path[sdl2_path]).read()  # type: ignore[union-attr]
-                check_arm32_elf(sdl2_bytes, "lib/libSDL2-2.0.so.0")
+            if sdl2_path not in members_by_path or not members_by_path[sdl2_path].isfile():
+                fail(f"missing {sdl2_path}")
+            sdl2_bytes = read_regular_file(dtar, members_by_path[sdl2_path], sdl2_path)
+            check_arm32_elf(sdl2_bytes, "lib/libSDL2-2.0.so.0")
 
             # Check bundled CA bundle
             cacert_path = f"{APP_PREFIX}/cacert.pem"
-            if cacert_path not in members_by_path or members_by_path[cacert_path].size == 0:
+            if (
+                cacert_path not in members_by_path
+                or not members_by_path[cacert_path].isfile()
+                or members_by_path[cacert_path].size == 0
+            ):
                 fail(f"missing or empty {cacert_path} (required for TLS on webOS 3.5)")
 
             # Check PNG dimensions using pure-stdlib IHDR parser
             for png_name, expected_size in EXPECTED_PNG_SIZES.items():
                 full = f"{APP_PREFIX}/{png_name}"
-                if full not in members_by_path:
+                if full not in members_by_path or not members_by_path[full].isfile():
                     fail(f"missing PNG asset: {full}")
-                png_bytes = dtar.extractfile(members_by_path[full]).read()  # type: ignore[union-attr]
+                png_bytes = read_regular_file(dtar, members_by_path[full], full)
                 check_png_size(png_bytes, png_name, expected_size)
 
     print(

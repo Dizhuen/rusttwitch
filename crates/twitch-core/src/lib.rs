@@ -55,18 +55,20 @@ impl<K: Eq + Hash, V> ByteBoundedLru<K, V> {
     }
 
     pub fn insert(&mut self, key: K, value: V, byte_size: usize) {
+        if byte_size > self.max_bytes {
+            return;
+        }
         if let Some((_, old_sz)) = self.entries.shift_remove(&key) {
             self.used_bytes = self.used_bytes.saturating_sub(old_sz);
         }
-        while self.used_bytes + byte_size > self.max_bytes && !self.entries.is_empty() {
+        while self.used_bytes.saturating_add(byte_size) > self.max_bytes && !self.entries.is_empty()
+        {
             if let Some((_, (_, evicted_sz))) = self.entries.shift_remove_index(0) {
                 self.used_bytes = self.used_bytes.saturating_sub(evicted_sz);
             }
         }
-        if byte_size <= self.max_bytes {
-            self.used_bytes += byte_size;
-            self.entries.insert(key, (value, byte_size));
-        }
+        self.used_bytes = self.used_bytes.saturating_add(byte_size);
+        self.entries.insert(key, (value, byte_size));
     }
 
     pub fn get(&mut self, key: &K) -> Option<&V> {
@@ -165,13 +167,18 @@ pub fn is_excluded_from_export(key: &str) -> bool {
 pub fn write_atomic_json(path: &Path, cfg: &SevenTvConfigV1) -> Result<(), ConfigExportError> {
     let tmp = path.with_extension("json.tmp");
     let data = serde_json::to_vec_pretty(cfg)?;
-    {
+    let write_res = (|| -> Result<(), std::io::Error> {
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(&data)?;
         f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ConfigExportError::Io(e));
     }
-    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -202,6 +209,17 @@ mod tests {
         assert_eq!(lru.len(), 1);
         assert!(lru.get(&"a").is_none());
         assert_eq!(lru.get(&"b"), Some(&2));
+    }
+
+    #[test]
+    fn lru_handles_usize_max_without_overflow() {
+        let mut lru = ByteBoundedLru::new(10);
+        lru.insert("keep", 1, 6);
+        lru.insert("huge", 2, usize::MAX);
+        assert_eq!(lru.len(), 1);
+        assert_eq!(lru.used_bytes(), 6);
+        assert_eq!(lru.get(&"keep"), Some(&1));
+        assert!(lru.get(&"huge").is_none());
     }
 
     #[test]

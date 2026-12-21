@@ -816,3 +816,80 @@ fn gql_helix_usher_chat_and_seventv_dtos_roundtrip() {
         ws_disp
     );
 }
+
+#[test]
+fn apply_serialized_settings_rejects_overflow_nonfinite_and_bad_app_version() {
+    let mut cfg = SevenTvConfigV1 {
+        app_version: Some("3.1.0".to_owned()),
+        chat_font_size_px: 13,
+        paints_drop_shadows: 1,
+        emote_margin_rem: -0.5,
+        emote_scale: 1.0,
+        chat_line_limit: 150,
+        ac_colon: 1,
+        ..SevenTvConfigV1::default()
+    };
+
+    let payload = SerializedSettings {
+        settings: vec![
+            SerializedSettingEntry {
+                key: "chat.font_size".to_owned(),
+                ty: "number".to_owned(),
+                value: json!(300),
+                timestamp: 1,
+                constructor_name: None,
+            },
+            SerializedSettingEntry {
+                key: "vanity.paints_drop_shadows".to_owned(),
+                ty: "number".to_owned(),
+                value: json!(256),
+                timestamp: 1,
+                constructor_name: None,
+            },
+            SerializedSettingEntry {
+                key: "chat_input.autocomplete.colon".to_owned(),
+                ty: "number".to_owned(),
+                value: json!(300),
+                timestamp: 1,
+                constructor_name: None,
+            },
+            SerializedSettingEntry {
+                key: "chat.emote_margin".to_owned(),
+                ty: "number".to_owned(),
+                value: json!(1e300),
+                timestamp: 1,
+                constructor_name: None,
+            },
+            SerializedSettingEntry {
+                key: "chat.emote_scale".to_owned(),
+                ty: "number".to_owned(),
+                value: json!(1e300),
+                timestamp: 1,
+                constructor_name: None,
+            },
+            SerializedSettingEntry {
+                key: "chat.line_limit".to_owned(),
+                ty: "number".to_owned(),
+                value: json!(u64::MAX),
+                timestamp: 1,
+                constructor_name: None,
+            },
+            SerializedSettingEntry {
+                key: "app.version".to_owned(),
+                ty: "string".to_owned(),
+                value: json!(42),
+                timestamp: 1,
+                constructor_name: None,
+            },
+        ],
+    };
+
+    cfg.apply_serialized_settings(&payload);
+    assert_eq!(cfg.chat_font_size_px, 13);
+    assert_eq!(cfg.paints_drop_shadows, 1);
+    assert_eq!(cfg.ac_colon, 1);
+    assert!((cfg.emote_margin_rem - (-0.5)).abs() < f32::EPSILON);
+    assert!((cfg.emote_scale - 1.0).abs() < f32::EPSILON);
+    assert_eq!(cfg.chat_line_limit, 150);
+    assert_eq!(cfg.app_version.as_deref(), Some("3.1.0"));
+}
