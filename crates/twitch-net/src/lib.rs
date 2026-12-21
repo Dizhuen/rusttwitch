@@ -1,3 +1,17 @@
+pub mod auth;
+pub mod gql;
+pub mod http;
+
+pub use auth::{
+    AuthError, DEFAULT_VIEWER_SCOPES, DevicePollOutcome, PublicAppClientId,
+    TWITCH_OAUTH_REVOKE_URL, TWITCH_OAUTH_TOKEN_URL, TWITCH_OAUTH_VALIDATE_URL, TwitchAuthClient,
+};
+pub use gql::{
+    TwitchApiError, TwitchGqlClient, WebGqlClientId, build_usher_live_url_full,
+    generate_play_session_id,
+};
+pub use http::{HttpError, HttpResponse, HttpsClient, ParsedUrl, parse_https_url, url_encode};
+
 use rustls::{ClientConfig, RootCertStore};
 use std::sync::Arc;
 use std::time::{Duration, Instant};

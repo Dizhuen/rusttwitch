@@ -4,11 +4,13 @@ use anyhow::Result;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use twitch_core::{CoopCancel, persistent_dir};
+use twitch_media::{parse_master_m3u8, select_webos_variant};
+use twitch_net::{TwitchGqlClient, generate_play_session_id};
 use twitch_render::{
     Color, DrawList, FramePacer, FramePhaseProfiler, FramePhaseSample, LOGICAL_HEIGHT,
     LOGICAL_WIDTH, SoftwareRenderer, vram_pools_within_budget,
 };
-use twitch_types::SevenTvConfigV1;
+use twitch_types::{GqlStreamCard, SevenTvConfigV1};
 use twitch_ui::{AppUiState, RuntimeDiagnostics, UiAction, UiOutcome, build_frame};
 use twitch_webos::{Gles2Renderer, PlatformEvent, RemoteKey, WebOsWindow, is_webos_runtime};
 
@@ -27,8 +29,144 @@ fn map_remote_key(k: RemoteKey) -> Option<UiAction> {
         RemoteKey::Red => Some(UiAction::ToggleChat),
         RemoteKey::Green => Some(UiAction::ToggleQuality),
         RemoteKey::Yellow => Some(UiAction::ToggleEmotes),
+        RemoteKey::Blue => Some(UiAction::Refresh),
         _ => None,
     }
+}
+
+enum NetCmd {
+    FetchTopStreams,
+    ResolveChannel(String),
+    Shutdown,
+}
+
+enum NetEvent {
+    TopStreamsLoaded(Vec<GqlStreamCard>),
+    DirectoryError(String),
+    StreamResolved {
+        channel: String,
+        quality_label: String,
+        variant_count: usize,
+        playlist_uri: String,
+    },
+    StreamError {
+        channel: String,
+        message: String,
+    },
+}
+
+fn spawn_net_worker() -> (mpsc::Sender<NetCmd>, mpsc::Receiver<NetEvent>) {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<NetCmd>();
+    let (ev_tx, ev_rx) = mpsc::channel::<NetEvent>();
+    std::thread::Builder::new()
+        .name("rusttwitch-net".into())
+        .spawn(move || {
+            let client = TwitchGqlClient::new();
+            while let Ok(cmd) = cmd_rx.recv() {
+                match cmd {
+                    NetCmd::Shutdown => break,
+                    NetCmd::FetchTopStreams => match client.fetch_top_live_streams(6) {
+                        Ok(streams) => {
+                            twitch_core::rtw_info!(
+                                "net",
+                                "Fetched {} live Twitch streams via GQL",
+                                streams.len()
+                            );
+                            let _ = ev_tx.send(NetEvent::TopStreamsLoaded(streams));
+                        }
+                        Err(e) => {
+                            twitch_core::rtw_warn!("net", "FetchTopStreams failed: {e}");
+                            let _ = ev_tx.send(NetEvent::DirectoryError(e.to_string()));
+                        }
+                    },
+                    NetCmd::ResolveChannel(login) => {
+                        let session_id = generate_play_session_id();
+                        match client.fetch_live_playback_token(&login).and_then(|tok| {
+                            client.fetch_live_master_m3u8(&login, &tok, &session_id)
+                        }) {
+                            Ok(master) => {
+                                let variants = parse_master_m3u8(&master);
+                                if let Some(best) = select_webos_variant(&variants, 10_000_000) {
+                                    let fps = best.frame_rate_x100 / 100;
+                                    let mbps = best.bandwidth as f32 / 1_000_000.0;
+                                    let quality_label = format!(
+                                        "{}p{} • {:.1} Mbps ({} var)",
+                                        best.height,
+                                        fps,
+                                        mbps,
+                                        variants.len()
+                                    );
+                                    twitch_core::rtw_info!(
+                                        "net",
+                                        "Resolved live HLS for '{login}': {quality_label}"
+                                    );
+                                    let _ = ev_tx.send(NetEvent::StreamResolved {
+                                        channel: login,
+                                        quality_label,
+                                        variant_count: variants.len(),
+                                        playlist_uri: best.uri.clone(),
+                                    });
+                                } else {
+                                    let _ = ev_tx.send(NetEvent::StreamError {
+                                        channel: login,
+                                        message: "No compatible H.264 variant".into(),
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                twitch_core::rtw_warn!(
+                                    "net",
+                                    "ResolveChannel '{login}' failed: {e}"
+                                );
+                                let _ = ev_tx.send(NetEvent::StreamError {
+                                    channel: login,
+                                    message: e.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .expect("spawn net worker");
+    (cmd_tx, ev_rx)
+}
+
+fn run_live_probe() -> Result<()> {
+    let client = TwitchGqlClient::new();
+    let streams = client.fetch_top_live_streams(6)?;
+    println!("Live Twitch GQL top streams: {}", streams.len());
+    for (i, s) in streams.iter().enumerate() {
+        println!(
+            "  {}. {} ({}) — {} viewers [{}] — {}",
+            i + 1,
+            s.broadcaster_name,
+            s.broadcaster_login,
+            s.viewers_count,
+            s.game_name,
+            s.title
+        );
+    }
+    if let Some(first) = streams.first() {
+        let tok = client.fetch_live_playback_token(&first.broadcaster_login)?;
+        let sid = generate_play_session_id();
+        let master = client.fetch_live_master_m3u8(&first.broadcaster_login, &tok, &sid)?;
+        let variants = parse_master_m3u8(&master);
+        let best = select_webos_variant(&variants, 10_000_000);
+        println!(
+            "Usher Live Master for '{}': {} variants, selected={:?}",
+            first.broadcaster_login,
+            variants.len(),
+            best.map(|v| format!(
+                "{}x{}@{}fps {}bps",
+                v.width,
+                v.height,
+                v.frame_rate_x100 / 100,
+                v.bandwidth
+            ))
+        );
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -44,6 +182,10 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--version") {
         println!("rusttwitch {}", app_version());
         return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--probe-live") {
+        return run_live_probe();
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--render-preview")
@@ -169,6 +311,9 @@ fn main() -> Result<()> {
     };
     twitch_core::logger::flush();
 
+    let (net_tx, net_rx) = spawn_net_worker();
+    let _ = net_tx.send(NetCmd::FetchTopStreams);
+
     let mut ui = AppUiState::new(RuntimeDiagnostics {
         app_version: app_version().to_owned(),
         gpu_vendor,
@@ -187,20 +332,54 @@ fn main() -> Result<()> {
     while running {
         let frame_start = Instant::now();
         let t_bridge = Instant::now();
+
+        while let Ok(net_ev) = net_rx.try_recv() {
+            match net_ev {
+                NetEvent::TopStreamsLoaded(streams) => {
+                    ui.apply_live_streams(streams);
+                    needs_redraw = true;
+                }
+                NetEvent::DirectoryError(err) => {
+                    ui.directory_status = "Offline / Fallback".into();
+                    twitch_core::rtw_warn!("ui", "Directory fallback active: {err}");
+                    needs_redraw = true;
+                }
+                NetEvent::StreamResolved {
+                    channel,
+                    quality_label,
+                    variant_count,
+                    playlist_uri,
+                } => {
+                    twitch_core::rtw_info!(
+                        "player",
+                        "Stream '{channel}' ready ({variant_count} variants): {playlist_uri}"
+                    );
+                    ui.player_stream_status = quality_label;
+                    needs_redraw = true;
+                }
+                NetEvent::StreamError { channel, message } => {
+                    twitch_core::rtw_warn!("player", "Stream '{channel}' error: {message}");
+                    ui.player_stream_status = format!("Error: {message}");
+                    needs_redraw = true;
+                }
+            }
+        }
+
         while let Ok(cmd) = cmd_rx.try_recv() {
             twitch_core::rtw_info!("remote", "Received local server command: {cmd:?}");
             match cmd {
                 devmode::RemoteCommand::OpenChannel(ch) => {
                     ui.open_channel(&ch);
+                    let _ = net_tx.send(NetCmd::ResolveChannel(ch));
                     needs_redraw = true;
                 }
                 devmode::RemoteCommand::PlayPause => {
-                    if ui.handle_action(UiAction::Select) == UiOutcome::Redraw {
+                    if ui.handle_action(UiAction::Select) != UiOutcome::None {
                         needs_redraw = true;
                     }
                 }
                 devmode::RemoteCommand::Back => {
-                    if ui.handle_action(UiAction::Back) == UiOutcome::Redraw {
+                    if ui.handle_action(UiAction::Back) != UiOutcome::None {
                         needs_redraw = true;
                     }
                 }
@@ -273,6 +452,14 @@ fn main() -> Result<()> {
                     if let Some(action) = map_remote_key(k) {
                         match ui.handle_action(action) {
                             UiOutcome::Redraw => needs_redraw = true,
+                            UiOutcome::OpenChannel(ch) => {
+                                let _ = net_tx.send(NetCmd::ResolveChannel(ch));
+                                needs_redraw = true;
+                            }
+                            UiOutcome::RefreshDirectory => {
+                                let _ = net_tx.send(NetCmd::FetchTopStreams);
+                                needs_redraw = true;
+                            }
                             UiOutcome::Quit => running = false,
                             UiOutcome::None => {}
                         }
@@ -284,6 +471,14 @@ fn main() -> Result<()> {
                     let ly = (y as f32 / win_h.max(1) as f32) * LOGICAL_HEIGHT;
                     match ui.handle_action(UiAction::PointerClick { x: lx, y: ly }) {
                         UiOutcome::Redraw => needs_redraw = true,
+                        UiOutcome::OpenChannel(ch) => {
+                            let _ = net_tx.send(NetCmd::ResolveChannel(ch));
+                            needs_redraw = true;
+                        }
+                        UiOutcome::RefreshDirectory => {
+                            let _ = net_tx.send(NetCmd::FetchTopStreams);
+                            needs_redraw = true;
+                        }
                         UiOutcome::Quit => running = false,
                         UiOutcome::None => {}
                     }
@@ -296,7 +491,7 @@ fn main() -> Result<()> {
                     } else {
                         continue;
                     };
-                    if ui.handle_action(action) == UiOutcome::Redraw {
+                    if ui.handle_action(action) != UiOutcome::None {
                         needs_redraw = true;
                     }
                 }
@@ -304,6 +499,7 @@ fn main() -> Result<()> {
         }
     }
 
+    let _ = net_tx.send(NetCmd::Shutdown);
     cancel.trigger();
     twitch_core::rtw_info!("app", "RustTwitch exited cleanly");
     twitch_core::logger::flush();

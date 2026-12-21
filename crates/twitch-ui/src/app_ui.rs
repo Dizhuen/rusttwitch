@@ -95,12 +95,15 @@ pub enum UiAction {
     ToggleChat,
     ToggleQuality,
     ToggleEmotes,
+    Refresh,
     PointerClick { x: f32, y: f32 },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiOutcome {
     Redraw,
+    OpenChannel(String),
+    RefreshDirectory,
     Quit,
     None,
 }
@@ -160,6 +163,8 @@ pub struct AppUiState {
     pub streams: Vec<StreamCard>,
     pub active_channel: String,
     pub active_title: String,
+    pub directory_status: String,
+    pub player_stream_status: String,
     pub player_hud_visible: bool,
     pub player_chat_visible: bool,
     pub seventv_enabled: bool,
@@ -264,6 +269,8 @@ impl AppUiState {
             streams,
             active_channel: "twitch".into(),
             active_title: "RustTwitch Native LG webOS 3.5 • 60 FPS GLES2".into(),
+            directory_status: "Loading Twitch...".into(),
+            player_stream_status: "Auto (1080p60)".into(),
             player_hud_visible: true,
             player_chat_visible: true,
             seventv_enabled: true,
@@ -292,6 +299,47 @@ impl AppUiState {
         self.sidebar_idx = NavTab::Player.index();
         self.focus_zone = FocusZone::Content;
         self.player_hud_visible = true;
+        self.player_stream_status = "Resolving HLS...".into();
+    }
+
+    pub fn apply_live_streams(&mut self, cards: Vec<twitch_types::GqlStreamCard>) {
+        if cards.is_empty() {
+            self.directory_status = "Live: 0".into();
+            return;
+        }
+        let palette = [
+            (Color::rgb(78, 38, 148), Color::rgb(26, 18, 46)),
+            (Color::rgb(138, 34, 34), Color::rgb(34, 16, 20)),
+            (Color::rgb(28, 76, 134), Color::rgb(14, 24, 42)),
+            (Color::rgb(24, 108, 86), Color::rgb(14, 32, 28)),
+            (Color::rgb(130, 72, 34), Color::rgb(36, 22, 18)),
+            (Color::rgb(112, 48, 92), Color::rgb(28, 16, 28)),
+        ];
+        self.streams = cards
+            .into_iter()
+            .take(6)
+            .enumerate()
+            .map(|(i, c)| {
+                let (accent_top, accent_bottom) = palette[i % palette.len()];
+                StreamCard {
+                    channel_login: c.broadcaster_login,
+                    display_name: c.broadcaster_name,
+                    title: c.title,
+                    category: if c.game_name.is_empty() {
+                        "Just Chatting".into()
+                    } else {
+                        c.game_name
+                    },
+                    viewers: c.viewers_count.min(u32::MAX as u64) as u32,
+                    accent_top,
+                    accent_bottom,
+                }
+            })
+            .collect();
+        if self.grid_idx >= self.streams.len() {
+            self.grid_idx = 0;
+        }
+        self.directory_status = format!("Twitch Live ({})", self.streams.len());
     }
 
     pub fn handle_action(&mut self, action: UiAction) -> UiOutcome {
@@ -303,6 +351,10 @@ impl AppUiState {
             UiAction::ToggleEmotes => {
                 self.seventv_enabled = !self.seventv_enabled;
                 return UiOutcome::Redraw;
+            }
+            UiAction::Refresh => {
+                self.directory_status = "Refreshing...".into();
+                return UiOutcome::RefreshDirectory;
             }
             UiAction::ToggleQuality => {
                 if self.active_tab == NavTab::Player {
@@ -399,6 +451,7 @@ impl AppUiState {
                         UiAction::Select => {
                             if let Some(card) = self.streams.get(self.grid_idx).cloned() {
                                 self.open_channel(&card.channel_login);
+                                return UiOutcome::OpenChannel(card.channel_login);
                             }
                             UiOutcome::Redraw
                         }
@@ -484,6 +537,7 @@ impl AppUiState {
                     self.grid_idx = i;
                     if let Some(card) = self.streams.get(i).cloned() {
                         self.open_channel(&card.channel_login);
+                        return UiOutcome::OpenChannel(card.channel_login);
                     }
                     return UiOutcome::Redraw;
                 }
@@ -610,7 +664,8 @@ fn draw_stream_grid(state: &AppUiState, dl: &mut DrawList) {
     );
 
     let sub = format!(
-        "{} • {} • 1280x720 GLES2",
+        "{} • {} • {}",
+        state.directory_status,
         state.diagnostics.gpu_renderer,
         if state.seventv_enabled {
             "7TV ON"
@@ -904,7 +959,7 @@ fn build_player_punch_through_frame(state: &AppUiState, dl: &mut DrawList) {
             COL_TEXT,
         );
         dl.draw_text(
-            t(state.lang, TextKey::PlaybackQualityAuto),
+            &state.player_stream_status,
             116.0,
             bar_y + 27.0,
             18.0,
@@ -1029,7 +1084,10 @@ mod tests {
         assert_eq!(bg_px[3], 255);
 
         // 2. Selecting a stream enters Player mode with exact alpha == 0 video punch-through!
-        assert_eq!(ui.handle_action(UiAction::Select), UiOutcome::Redraw);
+        assert_eq!(
+            ui.handle_action(UiAction::Select),
+            UiOutcome::OpenChannel("twitch".into())
+        );
         assert_eq!(ui.active_tab, NavTab::Player);
         build_frame(&ui, &mut dl);
         let player_rgba = sw.render_to_rgba(&dl);
