@@ -16,7 +16,19 @@ if [[ ! -f "${BINARY}" ]]; then
 fi
 
 mkdir -p "${OUT_DIR}" "${STAGE_DIR}/lib"
-cp "${SCRIPT_DIR}/appinfo.json" "${STAGE_DIR}/appinfo.json"
+if [[ -n "${RUSTTWITCH_APP_VERSION:-}" ]]; then
+    python3 - "${SCRIPT_DIR}/appinfo.json" "${STAGE_DIR}/appinfo.json" "${RUSTTWITCH_APP_VERSION}" << 'PYVER'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+data["version"] = sys.argv[3]
+with open(sys.argv[2], "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+PYVER
+else
+    cp "${SCRIPT_DIR}/appinfo.json" "${STAGE_DIR}/appinfo.json"
+fi
+
 cp "${BINARY}" "${STAGE_DIR}/rusttwitch"
 chmod 0755 "${STAGE_DIR}/rusttwitch"
 

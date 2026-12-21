@@ -1,9 +1,11 @@
+pub mod logger;
+
 use bitflags::bitflags;
 use indexmap::IndexMap;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::hash::Hash;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::watch;
@@ -11,6 +13,33 @@ use twitch_types::{
     ChannelLogin, SerializedSettingEntry, SerializedSettings, SevenTvConfigV1, WireChatMessage,
     WireEmoteV3,
 };
+
+/// Returns a writable persistent directory for config, logs, and cache on LG webOS 3.5 and Linux.
+pub fn persistent_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        let p = PathBuf::from(xdg).join("rusttwitch");
+        if std::fs::create_dir_all(&p).is_ok() {
+            return p;
+        }
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        let p = PathBuf::from(home).join(".config").join("rusttwitch");
+        if std::fs::create_dir_all(&p).is_ok() {
+            return p;
+        }
+    }
+    let webos_fallback = PathBuf::from("/media/developer/temp/webosbrew/org.rusttwitch.app");
+    if Path::new("/media/developer").exists() && std::fs::create_dir_all(&webos_fallback).is_ok() {
+        return webos_fallback;
+    }
+    let tmp = std::env::temp_dir().join("rusttwitch");
+    let _ = std::fs::create_dir_all(&tmp);
+    tmp
+}
 
 /// Fan-in cooperative cancellation handle (Oxide RFD 400).
 #[derive(Clone)]

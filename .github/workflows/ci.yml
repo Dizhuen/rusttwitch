@@ -1,4 +1,4 @@
-name: CI & LG webOS 3.5 Build
+name: CI & LG webOS 3.5 Release
 
 on:
   push:
@@ -6,6 +6,20 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      bump:
+        description: "SemVer bump type (auto / patch / minor / major)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,6 +35,8 @@ jobs:
           toolchain: 1.98.0
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Release version script self-test
+        run: python3 scripts/compute_release_version.py --self-test
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Clippy (desktop)
@@ -31,10 +47,16 @@ jobs:
         run: cargo run --bin rusttwitch -- --self-test
 
   webos-build-and-verify:
-    name: LG webOS 3.5 ARMv7 Build, 7-Gate Audit & IPK
+    name: LG webOS 3.5 ARMv7 Build, 7-Gate Audit & Release
+    needs: desktop-regression
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.98.0
@@ -44,6 +66,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
+      - name: Compute next SemVer release version
+        id: ver
+        env:
+          RELEASE_BUMP: ${{ github.event.inputs.bump || 'auto' }}
+        run: |
+          VERSION=$(python3 scripts/compute_release_version.py version)
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Computed release version: v${VERSION}"
       - name: Install webOS CLI & asset tools
         run: |
           sudo apt-get update -qq
@@ -65,10 +96,14 @@ jobs:
             exit 1
           fi
       - name: Clippy (ARMv7 webOS)
+        env:
+          RUSTTWITCH_APP_VERSION: ${{ steps.ver.outputs.version }}
         run: |
           source packaging/webos/webos-env.sh ~/.local/share/webos-sdk
           cargo clippy -p twitch-app --target armv7-unknown-linux-gnueabi --no-default-features --features webos -- -D warnings
       - name: Build ARMv7 release binary
+        env:
+          RUSTTWITCH_APP_VERSION: ${{ steps.ver.outputs.version }}
         run: |
           source packaging/webos/webos-env.sh ~/.local/share/webos-sdk
           cargo build --release -p twitch-app --target armv7-unknown-linux-gnueabi --no-default-features --features webos
@@ -81,6 +116,8 @@ jobs:
             --sysroot "${WEBOS_SYSROOT}" \
             --json-out dist/webos-binary-metrics.json
       - name: Package & verify IPK
+        env:
+          RUSTTWITCH_APP_VERSION: ${{ steps.ver.outputs.version }}
         run: |
           source packaging/webos/webos-env.sh ~/.local/share/webos-sdk
           ./packaging/webos/package-ipk.sh target/armv7-unknown-linux-gnueabi/release/rusttwitch dist
@@ -90,3 +127,21 @@ jobs:
         with:
           name: rusttwitch-webos-ipk
           path: dist/
+      - name: Publish Versioned GitHub Release (SemVer + Changelog)
+        if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_BUMP: ${{ github.event.inputs.bump || 'auto' }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          python3 scripts/compute_release_version.py changelog dist > release_notes.md
+          cat release_notes.md
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+            gh release edit "${TAG}" --notes-file release_notes.md
+          else
+            gh release create "${TAG}" dist/* \
+              --target "${{ github.sha }}" \
+              --title "RustTwitch ${TAG} (LG webOS 3.5)" \
+              --notes-file release_notes.md
+          fi
