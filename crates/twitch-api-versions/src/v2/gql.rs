@@ -21,3 +21,16 @@ pub struct PersistedQueryMeta {
     #[serde(rename = "sha256Hash")]
     pub sha256_hash: String,
 }
+
+/// Optional VOD playback limits carried in `videoPlaybackAccessToken.value` (RFD 0002 P2-C2 §3).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VodTokenLimits {
+    #[serde(default)]
+    pub maximum_resolution: Option<String>,
+    #[serde(default)]
+    pub maximum_video_bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    pub maximum_resolution_reasons: Vec<String>,
+    #[serde(default)]
+    pub is_dvr: bool,
+}

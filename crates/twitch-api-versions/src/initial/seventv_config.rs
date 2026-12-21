@@ -2,6 +2,136 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// All 106 canonical `SevenTV/Extension@4b82e4df` setting keys (RFD 0003 P3-C6).
+///
+/// Order matches RFD 0003 P3-C6 tables §1.1–§1.5 verbatim (including capital `B` in
+/// `vanity.7tv_Badges`).
+pub const SEVENTV_CONFIG_KEYS_V1: [&str; 106] = [
+    // §1.1 GlobalSettings.ts (20)
+    "app.version",
+    "app.7tv.token",
+    "ui.emote_menu.favorites",
+    "ui.emote_menu.usage",
+    "ui.emote_menu.collapsed_sets",
+    "ui.transparent_backgrounds",
+    "chat.font-april-fools",
+    "chat.font-april-fools-dismissed",
+    "chat.font-april-fools-2026",
+    "chat.font-april-fools-2026-dismissed",
+    "chat.alternating_background",
+    "chat.alternating_background_color",
+    "general.blur_unlisted_emotes",
+    "chat.emote_margin",
+    "chat.emote_scale",
+    "ui.emote_menu.default_tab",
+    "ui.emote_menu.most_used",
+    "vanity.nametag_paints",
+    "vanity.7tv_Badges",
+    "vanity.paints_drop_shadows",
+    // §1.2 Utility / Feature Modules (13)
+    "general.autoclaim.channel_points",
+    "avatars.animation",
+    "chat.vods",
+    "commands.song.oauth",
+    "ui.emote_menu_search",
+    "ui.emote_menu.button_placement",
+    "chat.mod_logs.enabled",
+    "chat.mod_logs.ack_risks",
+    "player.skip_content_restriction",
+    "player.video_stats",
+    "player.action_onclick",
+    "ui.sidebar_previews",
+    "ui.sidebar_hover_expand",
+    // §1.3 ChatInputModule.vue (9) + Nuke.vue (6)
+    "chat_input.autocomplete.colon",
+    "chat_input.autocomplete.colon.emoji",
+    "chat_input.autocomplete.colon.mode",
+    "chat_input.autocomplete.carousel",
+    "chat_input.autocomplete.carousel_arrow_keys",
+    "chat_input.autocomplete.carousel.mode",
+    "chat_input.autocomplete.chatters",
+    "chat_input.spam.bypass_duplicate",
+    "chat_input.spam.rapid_fire_send",
+    "cmd.nuke.enabled",
+    "cmd.nuke.action",
+    "cmd.nuke.before",
+    "cmd.nuke.after",
+    "cmd.nuke.reason",
+    "cmd.nuke.action.duration",
+    // §1.4 ChatModule.vue (32)
+    "chat.show_emote_modifiers",
+    "chat.mod_slider",
+    "chat.mod_messages",
+    "chat.ignore_clear_chat",
+    "chat.slash_me_style",
+    "chat.message_batch_duration",
+    "chat.smooth_scroll_duration",
+    "chat.line_limit",
+    "ui.compact_tooltips",
+    "chat.padding",
+    "chat.font_size",
+    "chat.colored_mentions",
+    "chat.deleted_messages",
+    "chat.timestamp_with_seconds",
+    "chat.timestamp_format",
+    "chat.user_card",
+    "chat.copy_icon_toggle",
+    "highlights.basic.mention",
+    "highlights.basic.mention_sound",
+    "highlights.basic.mention_title_flash",
+    "highlights.basic.monitored_low_trust_user",
+    "highlights.basic.restricted_low_trust_user",
+    "highlights.basic.returning_chatter",
+    "highlights.basic.raider",
+    "highlights.basic.first_time_chatter",
+    "highlights.basic.self",
+    "highlights.custom",
+    "highlights.sound_volume",
+    "highlights.display_style",
+    "highlights.opacity",
+    "chat.hide_bits_balance",
+    "chat.hide_shared_chat",
+    // §1.5 HiddenElementsModule.vue (26)
+    "layout.hide_channel_leaderboard",
+    "layout.hide_chat_input_box",
+    "layout.hide_chat_input_send_button",
+    "layout.hide_buttons_below_chatbox",
+    "layout.hide_stream_chat_bar",
+    "layout.hide_community_highlights",
+    "layout.hide_community_challenge_contributions",
+    "layout.hide_pinned_hype_chats",
+    "chat.hide_timestamps_vods",
+    "layout.hide_bits_buttons",
+    "layout.hide_hype_chat_button",
+    "layout.hide_subscribe_button",
+    "layout.hide_prime_offers",
+    "layout.hide_unfollow_button",
+    "layout.hide_combos_button",
+    "layout.hide_live_notification_button",
+    "layout.hide_channel_point_balance_button",
+    "layout.hide_recommended_channels",
+    "layout.hide_live_channels",
+    "layout.hide_viewers_also_watch",
+    "layout.hide_top_bar_of_stream",
+    "layout.hide_player_controls",
+    "player.hide_player_extensions",
+    "player.hide_onscreen_celebrations",
+    "layout.hide_whispers",
+    "layout.hide_stories",
+];
+
+/// Client-only config key excluded from 7TV-compatible JSON exports (`serialize: false`).
+pub const CLIENT_ONLY_BYPASS_CHAR_KEY: &str = "rusttwitch.spam.bypass_char";
+
+/// The 5 upstream `serialize: false` keys in `GlobalSettings.ts`.
+pub const UPSTREAM_NS_KEYS_V1: [&str; 5] = [
+    "app.7tv.token",
+    "ui.emote_menu.usage",
+    "ui.emote_menu.collapsed_sets",
+    "chat.font-april-fools-dismissed",
+    "chat.font-april-fools-2026-dismissed",
+];
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HighlightDef {
     pub pattern: String,
@@ -28,23 +158,30 @@ pub struct SerializedSettingEntry {
 }
 
 /// Complete 106-key `SevenTV/Extension@4b82e4df` configuration schema (RFD 0003 P3-C6).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+///
+/// Secrets (`auth_token`, `song_cmd_audd_key`), upstream `ns` keys, and the client-only
+/// `spam_bypass_char` key are skipped on JSON serialization (`#[serde(skip_serializing)]`)
+/// and default safely on deserialization (`#[serde(default)]`).
+///
+/// `Debug` is implemented in `crate::impls` to redact `auth_token` and `song_cmd_audd_key`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct SevenTvConfigV1 {
     pub schema_version: u32,
+    #[serde(default)]
     pub app_version: Option<String>,
-    #[serde(skip_serializing)]
+    #[serde(default, skip_serializing)]
     pub auth_token: String,
     pub emote_favorites: BTreeSet<String>,
-    #[serde(skip_serializing)]
+    #[serde(default, skip_serializing)]
     pub emote_usage: BTreeMap<String, u64>,
-    #[serde(skip_serializing)]
+    #[serde(default, skip_serializing)]
     pub collapsed_sets: BTreeSet<String>,
     pub transparent_bg: bool,
     pub april_fools_2025: bool,
-    #[serde(skip_serializing)]
+    #[serde(default, skip_serializing)]
     pub april_fools_2025_dismissed: bool,
     pub april_fools_2026: bool,
-    #[serde(skip_serializing)]
+    #[serde(default, skip_serializing)]
     pub april_fools_2026_dismissed: bool,
     pub alt_chat_bg: bool,
     pub alt_chat_bg_color: String,
@@ -59,7 +196,7 @@ pub struct SevenTvConfigV1 {
     pub autoclaim_points: bool,
     pub animated_avatars: bool,
     pub chat_vods: bool,
-    #[serde(skip_serializing)]
+    #[serde(default, skip_serializing)]
     pub song_cmd_audd_key: String,
     pub emote_menu_search: bool,
     pub emote_menu_btn_pos: String,
@@ -143,7 +280,7 @@ pub struct SevenTvConfigV1 {
     pub hide_celebrations: bool,
     pub hide_whispers_mode: u8,
     pub hide_stories: bool,
-    #[serde(skip_serializing)]
+    #[serde(default = "crate::impls::default_bypass_char", skip_serializing)]
     pub spam_bypass_char: String,
     #[serde(default)]
     pub extra: BTreeMap<String, Value>,

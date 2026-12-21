@@ -39,3 +39,39 @@ pub struct WireChangeMap {
     #[serde(default)]
     pub pulled: Vec<WireChangeField>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireEventApiHello {
+    pub session_id: String,
+    pub heartbeat_interval: u64,
+    #[serde(default)]
+    pub subscription_limit: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WireEventApiDispatch {
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub body: WireChangeMap,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WireEventApiAck {
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub data: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireEventApiError {
+    pub code: u16,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WireEventApiSubscribe {
+    #[serde(rename = "type")]
+    pub sub_type: String,
+    pub condition: Value,
+}
