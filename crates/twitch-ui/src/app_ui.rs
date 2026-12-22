@@ -269,8 +269,8 @@ impl AppUiState {
             streams,
             active_channel: "twitch".into(),
             active_title: "RustTwitch Native LG webOS 3.5 • 60 FPS GLES2".into(),
-            directory_status: "Loading Twitch...".into(),
-            player_stream_status: "Auto (1080p60)".into(),
+            directory_status: "Загрузка Twitch...".into(),
+            player_stream_status: "Авто (1080p60)".into(),
             player_hud_visible: true,
             player_chat_visible: true,
             seventv_enabled: true,
@@ -299,7 +299,17 @@ impl AppUiState {
         self.sidebar_idx = NavTab::Player.index();
         self.focus_zone = FocusZone::Content;
         self.player_hud_visible = true;
-        self.player_stream_status = "Resolving HLS...".into();
+        self.player_stream_status = match self.lang {
+            Lang::Ru => "Поиск HLS-потока...".into(),
+            Lang::En => "Resolving HLS...".into(),
+        };
+    }
+
+    pub fn set_directory_offline(&mut self) {
+        self.directory_status = match self.lang {
+            Lang::Ru => "Офлайн • Резервный список".into(),
+            Lang::En => "Offline • Fallback list".into(),
+        };
     }
 
     pub fn apply_live_streams(&mut self, cards: Vec<twitch_types::GqlStreamCard>) {
@@ -958,22 +968,20 @@ fn build_player_punch_through_frame(state: &AppUiState, dl: &mut DrawList) {
             Rect::new(76.0, bar_y + 22.0, 30.0, 30.0),
             COL_TEXT,
         );
-        dl.draw_text(
+        let hint_text = t(state.lang, TextKey::HintBackClose);
+        let hint_w = DrawList::measure_text(hint_text, 16.0, false);
+        let hint_x = (video_w - 24.0 - hint_w).max(320.0);
+        let status_max_w = (hint_x - 116.0 - 20.0).max(80.0);
+        dl.draw_text_ellipsis(
             &state.player_stream_status,
             116.0,
             bar_y + 27.0,
+            status_max_w,
             18.0,
             false,
             COL_TEXT,
         );
-        dl.draw_text(
-            t(state.lang, TextKey::HintBackClose),
-            video_w - 280.0,
-            bar_y + 27.0,
-            16.0,
-            false,
-            COL_TEXT_MUTED,
-        );
+        dl.draw_text(hint_text, hint_x, bar_y + 27.0, 16.0, false, COL_TEXT_MUTED);
     }
 
     if state.player_chat_visible {
@@ -1014,16 +1022,23 @@ fn build_player_punch_through_frame(state: &AppUiState, dl: &mut DrawList) {
             }
             let name = format!("{}: ", line.author);
             let nw = dl.draw_text(&name, x, y, 16.0, true, line.author_color);
-            dl.draw_text_ellipsis(
-                &line.text,
-                x + nw,
-                y,
-                (cx + CHAT_PANEL_W - 16.0) - (x + nw),
-                16.0,
-                false,
-                COL_TEXT,
-            );
-            y += 34.0;
+            let right_edge = cx + CHAT_PANEL_W - 16.0;
+            let first_line_w = (right_edge - (x + nw)).max(40.0);
+            let (line1, rest) = split_first_line(&line.text, first_line_w, 16.0);
+            dl.draw_text(line1, x + nw, y, 16.0, false, COL_TEXT);
+            if !rest.is_empty() {
+                y += 21.0;
+                dl.draw_text_ellipsis(
+                    rest,
+                    cx + 16.0,
+                    y,
+                    CHAT_PANEL_W - 32.0,
+                    16.0,
+                    false,
+                    COL_TEXT,
+                );
+            }
+            y += 32.0;
         }
         dl.pop_clip();
 
@@ -1054,6 +1069,33 @@ fn draw_footer_hints(state: &AppUiState, dl: &mut DrawList) {
         t(state.lang, TextKey::HintRedChat),
     );
     dl.draw_text(&hints, CONTENT_X, y, 15.0, false, COL_TEXT_MUTED);
+}
+
+fn split_first_line(text: &str, max_width: f32, font_size: f32) -> (&str, &str) {
+    if DrawList::measure_text(text, font_size, false) <= max_width {
+        return (text, "");
+    }
+    let mut last_space = None;
+    let mut cut = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let next = idx + ch.len_utf8();
+        if DrawList::measure_text(&text[..next], font_size, false) > max_width {
+            break;
+        }
+        cut = next;
+        if ch.is_whitespace() {
+            last_space = Some(idx);
+        }
+    }
+    if let Some(sp) = last_space
+        && sp > 0
+    {
+        return (&text[..sp], text[sp..].trim_start());
+    }
+    if cut == 0 {
+        return ("", text);
+    }
+    (&text[..cut], text[cut..].trim_start())
 }
 
 fn format_viewers(v: u32, lang: Lang) -> String {

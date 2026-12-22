@@ -23,6 +23,15 @@ impl WebGqlClientId {
     }
 }
 
+/// Validates a Twitch channel login (`1..=25` ASCII alphanumeric or `_`).
+pub fn is_valid_channel_login(login: &str) -> bool {
+    let len = login.len();
+    (1..=25).contains(&len)
+        && login
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 #[derive(Debug, Error)]
 pub enum TwitchApiError {
     #[error("HTTP error: {0}")]
@@ -81,6 +90,11 @@ impl TwitchGqlClient {
             });
         }
         let val: serde_json::Value = serde_json::from_slice(&resp.body).map_err(HttpError::from)?;
+        if val.get("data").is_none_or(|d| d.is_null())
+            && let Some(err_msg) = val.pointer("/errors/0/message").and_then(|v| v.as_str())
+        {
+            return Err(TwitchApiError::MissingData(format!("GQL error: {err_msg}")));
+        }
         Ok(val)
     }
 
@@ -115,6 +129,11 @@ impl TwitchGqlClient {
         channel_login: &str,
     ) -> Result<PlaybackAccessToken, TwitchApiError> {
         let login = channel_login.trim().to_ascii_lowercase();
+        if !is_valid_channel_login(&login) {
+            return Err(TwitchApiError::Http(HttpError::InvalidUrl(format!(
+                "invalid Twitch channel login: {channel_login:?}"
+            ))));
+        }
         let token = self.fetch_live_token_with_player_type(&login, "site")?;
         if let Ok(parsed) = serde_json::from_str::<PlaybackTokenValue>(&token.value)
             && parsed.authorization.forbidden
@@ -161,6 +180,11 @@ impl TwitchGqlClient {
         play_session_id: &str,
     ) -> Result<String, TwitchApiError> {
         let login = channel_login.trim().to_ascii_lowercase();
+        if !is_valid_channel_login(&login) {
+            return Err(TwitchApiError::Http(HttpError::InvalidUrl(format!(
+                "invalid Twitch channel login: {channel_login:?}"
+            ))));
+        }
         let p = cache_buster_7_digit();
         let url =
             build_usher_live_url_full(&login, &token.value, &token.signature, play_session_id, p);
@@ -194,10 +218,13 @@ pub fn build_usher_live_url_full(
     play_session_id: &str,
     cache_buster_p: u32,
 ) -> String {
+    let encoded_login = url_encode(channel_login.trim());
     let encoded_token = url_encode(raw_token_value);
+    let encoded_sig = url_encode(signature);
+    let encoded_sid = url_encode(play_session_id);
     let p = 1_000_000 + (cache_buster_p % 9_000_000);
     format!(
-        "{TWITCH_USHER_BASE}/{channel_login}.m3u8?token={encoded_token}&sig={signature}&allow_source=true&allow_audio_only=true&fast_bread=true&playlist_include_framerate=true&reassignments_supported=true&supported_codecs=avc1&p={p}&play_session_id={play_session_id}&transcode_mode=cbr_v1"
+        "{TWITCH_USHER_BASE}/{encoded_login}.m3u8?token={encoded_token}&sig={encoded_sig}&allow_source=true&allow_audio_only=true&fast_bread=true&playlist_include_framerate=true&reassignments_supported=true&supported_codecs=avc1&p={p}&play_session_id={encoded_sid}&transcode_mode=cbr_v1"
     )
 }
 
@@ -264,6 +291,11 @@ struct GqlStreamNode {
 pub fn parse_top_streams_response(
     val: &serde_json::Value,
 ) -> Result<Vec<GqlStreamCard>, TwitchApiError> {
+    if let Some(err_msg) = val.pointer("/errors/0/message").and_then(|v| v.as_str())
+        && val.pointer("/data/streams/edges").is_none()
+    {
+        return Err(TwitchApiError::MissingData(format!("GQL error: {err_msg}")));
+    }
     let edges = val
         .pointer("/data/streams/edges")
         .and_then(|v| v.as_array())
@@ -316,6 +348,11 @@ pub fn parse_top_streams_response(
 pub fn parse_search_response(
     val: &serde_json::Value,
 ) -> Result<Vec<GqlStreamCard>, TwitchApiError> {
+    if let Some(err_msg) = val.pointer("/errors/0/message").and_then(|v| v.as_str())
+        && val.pointer("/data/searchFor/channels/items").is_none()
+    {
+        return Err(TwitchApiError::MissingData(format!("GQL error: {err_msg}")));
+    }
     let items = val
         .pointer("/data/searchFor/channels/items")
         .and_then(|v| v.as_array())
@@ -430,5 +467,20 @@ mod tests {
         assert!(url.contains("supported_codecs=avc1&"));
         assert!(url.contains("allow_audio_only=true"));
         assert!(url.contains("fast_bread=true"));
+    }
+
+    #[test]
+    fn prevents_usher_url_injection_and_surfaces_gql_errors() {
+        assert!(!is_valid_channel_login("../admin?x=1"));
+        assert!(is_valid_channel_login("dota2ti_ru"));
+        let injected = build_usher_live_url_full("../evil?a=1", "{}", "s&p=1", "id&x=2", 1);
+        assert!(!injected.contains("../evil?a=1"));
+        assert!(injected.contains("%2F"));
+        assert!(injected.contains("sig=s%26p%3D1"));
+        assert!(injected.contains("play_session_id=id%26x%3D2"));
+
+        let err_payload = json!({ "errors": [{ "message": "service unavailable" }] });
+        let err = parse_top_streams_response(&err_payload).unwrap_err();
+        assert!(err.to_string().contains("service unavailable"));
     }
 }

@@ -451,6 +451,9 @@ impl Gles2Renderer {
         fb_width: i32,
         fb_height: i32,
     ) -> GpuRenderStats {
+        if fb_width <= 0 || fb_height <= 0 {
+            return GpuRenderStats::default();
+        }
         let t_tess = Instant::now();
         let batches = tessellate(list);
         let tessellate_us = t_tess.elapsed().as_micros() as u64;
@@ -564,7 +567,8 @@ impl Gles2Renderer {
                             let sx = (c.x as f32 * scale_x).floor() as c_int;
                             let sw = (c.w as f32 * scale_x).ceil() as c_int;
                             let sh = (c.h as f32 * scale_y).ceil() as c_int;
-                            let sy = fb_height - ((c.y + c.h) as f32 * scale_y).ceil() as c_int;
+                            let sy = fb_height
+                                - (c.y.saturating_add(c.h) as f32 * scale_y).ceil() as c_int;
                             (self.gl.scissor)(sx.max(0), sy.max(0), sw.max(0), sh.max(0));
                         }
                         None => {

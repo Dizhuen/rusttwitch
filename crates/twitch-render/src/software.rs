@@ -50,6 +50,9 @@ impl SoftwareRenderer {
                 clip,
             } = *cmd;
 
+            if !rect.is_finite() {
+                continue;
+            }
             let mut x0 = rect.x.floor() as i32;
             let mut y0 = rect.y.floor() as i32;
             let mut x1 = rect.right().ceil() as i32;
@@ -58,8 +61,8 @@ impl SoftwareRenderer {
             if let Some(c) = clip {
                 x0 = x0.max(c.x);
                 y0 = y0.max(c.y);
-                x1 = x1.min(c.x + c.w);
-                y1 = y1.min(c.y + c.h);
+                x1 = x1.min(c.x.saturating_add(c.w));
+                y1 = y1.min(c.y.saturating_add(c.h));
             }
             x0 = x0.clamp(0, FRAME_W as i32);
             y0 = y0.clamp(0, FRAME_H as i32);
@@ -214,8 +217,13 @@ fn blend_over_separate(dst: &mut [u8], src: Color) {
 
 /// Zero-dependency PNG encoder using uncompressed zlib store blocks.
 pub fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
-    let row_bytes = width as usize * 4;
-    assert_eq!(rgba.len(), row_bytes * height as usize);
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .expect("PNG row_bytes overflow");
+    let expected_len = row_bytes
+        .checked_mul(height as usize)
+        .expect("PNG buffer length overflow");
+    assert_eq!(rgba.len(), expected_len);
 
     let mut raw = Vec::with_capacity((row_bytes + 1) * height as usize);
     for y in 0..height as usize {
@@ -327,5 +335,26 @@ mod tests {
 
         let png = encode_png_rgba(&rgba, FRAME_W as u32, FRAME_H as u32);
         assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    }
+
+    #[test]
+    fn clip_rect_near_i32_max_does_not_overflow() {
+        let renderer = SoftwareRenderer::new();
+        let mut dl = DrawList::new(Color::TRANSPARENT);
+        dl.commands.push(DrawCmd::Quad {
+            rect: Rect::new(0.0, 0.0, 32.0, 32.0),
+            uv: [0.0, 0.0, 1.0, 1.0],
+            colors: [Color::WHITE; 4],
+            shader: ShaderKind::Solid,
+            texture: TextureRef::None,
+            clip: Some(crate::draw::ClipRect {
+                x: i32::MAX - 4,
+                y: i32::MAX - 4,
+                w: 100,
+                h: 100,
+            }),
+        });
+        let rgba = renderer.render_to_rgba(&dl);
+        assert_eq!(rgba.len(), FRAME_W * FRAME_H * 4);
     }
 }

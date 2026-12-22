@@ -107,6 +107,13 @@ pub fn normalize_devmode_url(raw: &str) -> Option<String> {
 }
 
 fn generate_session_pin() -> String {
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let mut bytes = [0u8; 4];
+        if f.read_exact(&mut bytes).is_ok() {
+            let val = u32::from_le_bytes(bytes) % 1_000_000;
+            return format!("{val:06}");
+        }
+    }
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     let mut h = DefaultHasher::new();
@@ -161,10 +168,20 @@ impl LocalPairingServer {
         let lan_bg = lan_ip.clone();
 
         std::thread::spawn(move || {
+            let mut failed_auths: u32 = 0;
+            let mut lockout_until: Option<std::time::Instant> = None;
             while !flag_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        handle_client(&mut stream, &on_cmd, &pin_bg, &lan_bg, port);
+                        handle_client(
+                            &mut stream,
+                            &on_cmd,
+                            &pin_bg,
+                            &lan_bg,
+                            port,
+                            &mut failed_auths,
+                            &mut lockout_until,
+                        );
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(50));
@@ -234,8 +251,15 @@ fn is_allowed_origin(origin: &str, lan_ip: &str, port: u16) -> bool {
     is_allowed_host(rest.trim_end_matches('/'), lan_ip, port)
 }
 
-fn handle_client<F>(stream: &mut TcpStream, on_cmd: &F, session_pin: &str, lan_ip: &str, port: u16)
-where
+fn handle_client<F>(
+    stream: &mut TcpStream,
+    on_cmd: &F,
+    session_pin: &str,
+    lan_ip: &str,
+    port: u16,
+    failed_auths: &mut u32,
+    lockout_until: &mut Option<std::time::Instant>,
+) where
     F: Fn(RemoteCommand) + Send + 'static,
 {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -328,9 +352,16 @@ where
     let body_end = (body_start + content_length).min(buf.len());
     let body = String::from_utf8_lossy(&buf[body_start..body_end]);
 
-    // Read-only LAN diagnostic endpoints are accessible directly for fast troubleshooting
+    let query_tok = parse_form_field(query_str, "token");
+    let body_tok = parse_form_field(&body, "token");
+    let authed = constant_time_eq(&query_tok, session_pin)
+        || constant_time_eq(&token_hdr, session_pin)
+        || constant_time_eq(&body_tok, session_pin);
+    let authed_token = if authed { Some(session_pin) } else { None };
+
+    // Read-only LAN diagnostic endpoints are accessible directly without ever leaking `session_pin`
     if method == "GET" && path == "/logs" {
-        let html = logs_viewer_html(session_pin);
+        let html = logs_viewer_html(authed_token);
         send_http_response(stream, "200 OK", &html);
         return;
     }
@@ -340,21 +371,33 @@ where
         return;
     }
     if method == "GET" && path == "/" {
-        let html = web_remote_html(session_pin);
+        let html = web_remote_html(authed_token);
         send_http_response(stream, "200 OK", &html);
         return;
     }
 
-    let query_tok = parse_form_field(query_str, "token");
-    let body_tok = parse_form_field(&body, "token");
-    let authed = constant_time_eq(&query_tok, session_pin)
-        || constant_time_eq(&token_hdr, session_pin)
-        || constant_time_eq(&body_tok, session_pin);
+    if let Some(until) = *lockout_until
+        && std::time::Instant::now() < until
+    {
+        send_http_response(
+            stream,
+            "429 Too Many Requests",
+            "<h1>429 Too Many Requests</h1><p>Повторите через несколько секунд.</p>",
+        );
+        return;
+    }
 
     if !authed {
+        *failed_auths = failed_auths.saturating_add(1);
+        if *failed_auths >= 5 {
+            *lockout_until = Some(std::time::Instant::now() + Duration::from_secs(5));
+            *failed_auths = 0;
+        }
         send_http_response(stream, "401 Unauthorized", unauthorized_html());
         return;
     }
+    *failed_auths = 0;
+    *lockout_until = None;
 
     if method == "POST" && path == "/remote/channel" {
         let ch = parse_form_field(&body, "channel");
@@ -427,17 +470,20 @@ pub fn html_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn logs_viewer_html(token: &str) -> String {
+fn logs_viewer_html(authed_token: Option<&str>) -> String {
     let raw = twitch_core::logger::recent_logs();
     let count = raw.lines().count();
     let path_str = twitch_core::logger::current_log_path()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "(in-memory)".into());
     let body = html_escape(&raw);
-    let tok = html_escape(token);
+    let q = match authed_token {
+        Some(tok) => format!("?token={}", html_escape(tok)),
+        None => String::new(),
+    };
     let path = html_escape(&path_str);
     format!(
-        r#"<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RustTwitch — Журнал событий</title><style>body{{background:#0e0e10;color:#efeff1;font-family:monospace;margin:0;padding:16px}}.bar{{display:flex;gap:10px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-family:sans-serif}}a.btn{{background:#26262c;color:#efeff1;text-decoration:none;padding:8px 14px;border-radius:8px;font-weight:700}}a.btn.accent{{background:#9146ff}}pre{{background:#18181b;border:1px solid #2f2f35;border-radius:10px;padding:12px;overflow:auto;max-height:80vh;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-word}}</style></head><body><div class="bar"><a class="btn" href="/?token={tok}">← Пульт</a><a class="btn accent" href="/logs?token={tok}">Обновить ({count})</a><a class="btn" href="/logs/download?token={tok}">Скачать .log</a><span style="color:#adadb8;font-size:12px">{path}</span></div><pre>{body}</pre></body></html>"#
+        r#"<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RustTwitch — Журнал событий</title><style>body{{background:#0e0e10;color:#efeff1;font-family:monospace;margin:0;padding:16px}}.bar{{display:flex;gap:10px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-family:sans-serif}}a.btn{{background:#26262c;color:#efeff1;text-decoration:none;padding:8px 14px;border-radius:8px;font-weight:700}}a.btn.accent{{background:#9146ff}}pre{{background:#18181b;border:1px solid #2f2f35;border-radius:10px;padding:12px;overflow:auto;max-height:80vh;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-word}}</style></head><body><div class="bar"><a class="btn" href="/{q}">← Пульт</a><a class="btn accent" href="/logs{q}">Обновить ({count})</a><a class="btn" href="/logs/download{q}">Скачать .log</a><span style="color:#adadb8;font-size:12px">{path}</span></div><pre>{body}</pre></body></html>"#
     )
 }
 
@@ -450,9 +496,22 @@ fn send_http_response(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
-fn web_remote_html(token: &str) -> String {
-    let tok = html_escape(token);
+fn web_remote_html(authed_token: Option<&str>) -> String {
     let ver = option_env!("RUSTTWITCH_APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    let logs_href = match authed_token {
+        Some(tok) => format!("/logs?token={}", html_escape(tok)),
+        None => "/logs".to_string(),
+    };
+    let token_input = match authed_token {
+        Some(tok) => format!(
+            r#"<input type="hidden" name="token" value="{}">"#,
+            html_escape(tok)
+        ),
+        None => {
+            r#"<input type="text" name="token" placeholder="6-значный PIN с экрана ТВ" required>"#
+                .to_string()
+        }
+    };
     let tmpl = r#"<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -473,11 +532,11 @@ button.sec{background:#26262c;color:#efeff1}
 <div class="card">
 <h1>RustTwitch v__VERSION__ — Диагностика</h1>
 <p>Журнал событий приложения на ТВ в реальном времени.</p>
-<a href="/logs?token=__TOKEN__" style="display:block;text-align:center;background:#9146ff;color:#fff;text-decoration:none;padding:11px;border-radius:10px;font-weight:700">Открыть журнал событий (/logs)</a>
+<a href="__LOGS_HREF__" style="display:block;text-align:center;background:#9146ff;color:#fff;text-decoration:none;padding:11px;border-radius:10px;font-weight:700">Открыть журнал событий (/logs)</a>
 </div>
 <div class="card">
 <h1>Открыть канал Twitch</h1>
-<form method="POST" action="/remote/channel"><input type="hidden" name="token" value="__TOKEN__">
+<form method="POST" action="/remote/channel">__TOKEN_INPUT__
 <input type="text" name="channel" placeholder="Логин канала Twitch..." required>
 <button type="submit">Открыть на ТВ</button>
 </form>
@@ -485,14 +544,16 @@ button.sec{background:#26262c;color:#efeff1}
 <div class="card">
 <h1>Продление LG DevMode</h1>
 <p>Вставьте ссылку <code>ResetDevModeSession</code> из письма LG или <code>sessionToken</code>.</p>
-<form method="POST" action="/save"><input type="hidden" name="token" value="__TOKEN__">
+<form method="POST" action="/save">__TOKEN_INPUT__
 <input type="text" name="url" placeholder="Ссылка ResetDevModeSession или sessionToken" required>
 <button type="submit" class="sec">Сохранить</button>
 </form>
 </div>
 </body>
 </html>"#;
-    tmpl.replace("__TOKEN__", &tok).replace("__VERSION__", ver)
+    tmpl.replace("__LOGS_HREF__", &logs_href)
+        .replace("__TOKEN_INPUT__", &token_input)
+        .replace("__VERSION__", ver)
 }
 
 fn pairing_success_html() -> &'static str {
@@ -550,5 +611,19 @@ mod tests {
             "192.168.1.50",
             8765
         ));
+    }
+
+    #[test]
+    fn unauthenticated_html_never_leaks_session_pin() {
+        let pin = "424242";
+        let unauth_home = web_remote_html(None);
+        assert!(!unauth_home.contains(pin));
+        assert!(unauth_home.contains(r#"placeholder="6-значный PIN"#));
+
+        let unauth_logs = logs_viewer_html(None);
+        assert!(!unauth_logs.contains(pin));
+
+        let auth_home = web_remote_html(Some(pin));
+        assert!(auth_home.contains(r#"value="424242""#));
     }
 }

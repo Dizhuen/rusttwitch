@@ -65,6 +65,10 @@ impl Rect {
         Self { x, y, w, h }
     }
 
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.w.is_finite() && self.h.is_finite()
+    }
+
     pub fn right(self) -> f32 {
         self.x + self.w
     }
@@ -196,7 +200,7 @@ impl DrawList {
     }
 
     pub fn fill_rect(&mut self, rect: Rect, color: Color) {
-        if rect.w <= 0.0 || rect.h <= 0.0 || color.a == 0 {
+        if !rect.is_finite() || rect.w <= 0.0 || rect.h <= 0.0 || color.a == 0 {
             return;
         }
         self.commands.push(DrawCmd::Quad {
@@ -210,7 +214,7 @@ impl DrawList {
     }
 
     pub fn fill_rect_gradient_v(&mut self, rect: Rect, top: Color, bottom: Color) {
-        if rect.w <= 0.0 || rect.h <= 0.0 {
+        if !rect.is_finite() || rect.w <= 0.0 || rect.h <= 0.0 {
             return;
         }
         self.commands.push(DrawCmd::Quad {
@@ -225,7 +229,12 @@ impl DrawList {
 
     /// 9-slice rounded rectangle using the `64x64` `circle_tex` (`GL_ALPHA`) — zero `sqrt` per pixel.
     pub fn rounded_rect(&mut self, rect: Rect, radius: f32, color: Color) {
-        if rect.w <= 0.0 || rect.h <= 0.0 || color.a == 0 {
+        if !rect.is_finite()
+            || !radius.is_finite()
+            || rect.w <= 0.0
+            || rect.h <= 0.0
+            || color.a == 0
+        {
             return;
         }
         let r = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
@@ -274,7 +283,13 @@ impl DrawList {
 
     /// Draws an outlined rectangle (used for TV D-pad focus rings and badges).
     pub fn stroke_rect(&mut self, rect: Rect, thickness: f32, color: Color) {
-        if rect.w <= 0.0 || rect.h <= 0.0 || thickness <= 0.0 || color.a == 0 {
+        if !rect.is_finite()
+            || !thickness.is_finite()
+            || rect.w <= 0.0
+            || rect.h <= 0.0
+            || thickness <= 0.0
+            || color.a == 0
+        {
             return;
         }
         let t = thickness.min(rect.w * 0.5).min(rect.h * 0.5);
@@ -288,7 +303,7 @@ impl DrawList {
     }
 
     pub fn draw_icon(&mut self, kind: IconKind, rect: Rect, tint: Color) {
-        if rect.w <= 0.0 || rect.h <= 0.0 || tint.a == 0 {
+        if !rect.is_finite() || rect.w <= 0.0 || rect.h <= 0.0 || tint.a == 0 {
             return;
         }
         let ir = icon_rect(kind);
@@ -311,7 +326,7 @@ impl DrawList {
     }
 
     pub fn draw_texture(&mut self, tex: TextureRef, rect: Rect, uv: [f32; 4], tint: Color) {
-        if rect.w <= 0.0 || rect.h <= 0.0 || tint.a == 0 {
+        if !rect.is_finite() || rect.w <= 0.0 || rect.h <= 0.0 || tint.a == 0 {
             return;
         }
         self.commands.push(DrawCmd::Quad {
@@ -326,6 +341,9 @@ impl DrawList {
 
     /// Measures single-line text width in logical `1280x720` pixels.
     pub fn measure_text(text: &str, font_size: f32, bold: bool) -> f32 {
+        if !font_size.is_finite() || font_size <= 0.0 {
+            return 0.0;
+        }
         let scale = font_size / BAKED_FONT_SIZE;
         let mut width = 0.0f32;
         for ch in text.chars() {
@@ -346,7 +364,13 @@ impl DrawList {
         bold: bool,
         color: Color,
     ) -> f32 {
-        if text.is_empty() || color.a == 0 {
+        if text.is_empty()
+            || color.a == 0
+            || !x.is_finite()
+            || !y.is_finite()
+            || !font_size.is_finite()
+            || font_size <= 0.0
+        {
             return 0.0;
         }
         let scale = font_size / BAKED_FONT_SIZE;
@@ -396,6 +420,16 @@ impl DrawList {
         bold: bool,
         color: Color,
     ) -> f32 {
+        if !max_width.is_finite()
+            || max_width <= 0.0
+            || !font_size.is_finite()
+            || font_size <= 0.0
+            || !x.is_finite()
+            || !y.is_finite()
+            || color.a == 0
+        {
+            return 0.0;
+        }
         if Self::measure_text(text, font_size, bold) <= max_width {
             return self.draw_text(text, x, y, font_size, bold, color);
         }
@@ -591,5 +625,21 @@ mod tests {
             Color::WHITE,
         );
         assert!(w_clip <= 125.0);
+    }
+
+    #[test]
+    fn rejects_non_finite_geometry_and_non_positive_font_sizes() {
+        let mut dl = DrawList::new(Color::BLACK);
+        dl.fill_rect(Rect::new(f32::NAN, 0.0, 10.0, 10.0), Color::WHITE);
+        dl.rounded_rect(Rect::new(0.0, 0.0, 20.0, 20.0), f32::INFINITY, Color::WHITE);
+        assert_eq!(
+            dl.draw_text("Hi", 0.0, 0.0, -12.0, false, Color::WHITE),
+            0.0
+        );
+        assert_eq!(
+            dl.draw_text_ellipsis("Hi", 0.0, 0.0, -5.0, 16.0, false, Color::WHITE),
+            0.0
+        );
+        assert!(dl.commands.is_empty());
     }
 }

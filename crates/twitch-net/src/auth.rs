@@ -58,6 +58,21 @@ struct OAuthErrorBody {
     error: String,
 }
 
+fn sanitize_oauth_error_body(body: &[u8]) -> String {
+    if let Ok(parsed) = serde_json::from_slice::<OAuthErrorBody>(body) {
+        let summary = match (parsed.error.trim(), parsed.message.trim()) {
+            ("", "") => String::new(),
+            (e, "") => e.to_owned(),
+            ("", m) => m.to_owned(),
+            (e, m) => format!("{e}: {m}"),
+        };
+        if !summary.is_empty() {
+            return summary.chars().take(160).collect();
+        }
+    }
+    "oauth error response".to_owned()
+}
+
 #[derive(Clone)]
 pub struct TwitchAuthClient {
     http: HttpsClient,
@@ -88,7 +103,7 @@ impl TwitchAuthClient {
         } else {
             Err(AuthError::Unexpected {
                 status: resp.status,
-                body: resp.body_text(),
+                body: sanitize_oauth_error_body(&resp.body),
             })
         }
     }
@@ -119,11 +134,13 @@ impl TwitchAuthClient {
                     serde_json::from_slice(&resp.body).map_err(HttpError::from)?;
                 Ok(parsed)
             }
-            401 => Err(AuthError::Unauthorized(resp.body_text())),
+            401 => Err(AuthError::Unauthorized(sanitize_oauth_error_body(
+                &resp.body,
+            ))),
             500..=599 => Err(AuthError::Transient(resp.status)),
             other => Err(AuthError::Unexpected {
                 status: other,
-                body: resp.body_text(),
+                body: sanitize_oauth_error_body(&resp.body),
             }),
         }
     }
@@ -145,7 +162,7 @@ impl TwitchAuthClient {
             500..=599 => Err(AuthError::Transient(resp.status)),
             other => Err(AuthError::Unexpected {
                 status: other,
-                body: resp.body_text(),
+                body: sanitize_oauth_error_body(&resp.body),
             }),
         }
     }
@@ -193,7 +210,7 @@ pub fn classify_device_poll_response(
     }
     Err(AuthError::Unexpected {
         status,
-        body: String::from_utf8_lossy(body).into_owned(),
+        body: sanitize_oauth_error_body(body),
     })
 }
 
@@ -223,5 +240,14 @@ mod tests {
             classify_device_poll_response(400, br#"{"message":"access_denied"}"#).unwrap(),
             DevicePollOutcome::Denied
         );
+    }
+
+    #[test]
+    fn sanitizes_unexpected_oauth_error_bodies() {
+        let raw = br#"{"access_token":"secret_tok_123","message":"invalid_grant"}"#;
+        let err = classify_device_poll_response(403, raw).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("invalid_grant"));
+        assert!(!msg.contains("secret_tok_123"));
     }
 }

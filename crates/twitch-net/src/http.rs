@@ -12,7 +12,11 @@ use std::time::Duration;
 use thiserror::Error;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(12);
-pub const DEFAULT_USER_AGENT: &str = "RustTwitch/0.3 (LG webOS 3.5; ARMv7)";
+pub const DEFAULT_USER_AGENT: &str = "RustTwitch/0.5 (LG webOS 3.5; ARMv7)";
+/// Hard memory cap on HTTP response bodies (8 MiB) to protect 32-bit ARMv7 TV RAM.
+pub const MAX_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+const MAX_HEADERS_COUNT: usize = 128;
 
 #[derive(Debug, Error)]
 pub enum HttpError {
@@ -63,34 +67,114 @@ pub struct ParsedUrl {
     pub path_and_query: String,
 }
 
+fn contains_ctl_or_whitespace(s: &str) -> bool {
+    s.bytes()
+        .any(|b| b <= 0x20 || b == 0x7F || b == b'\r' || b == b'\n')
+}
+
 pub fn parse_https_url(url: &str) -> Result<ParsedUrl, HttpError> {
+    if contains_ctl_or_whitespace(url) {
+        return Err(HttpError::InvalidUrl(
+            "URL contains control characters or whitespace".into(),
+        ));
+    }
     let rest = url
         .strip_prefix("https://")
         .ok_or_else(|| HttpError::InvalidUrl(format!("only https:// is supported: {url}")))?;
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
+    // Strip URL fragment before splitting authority/path
+    let rest_no_frag = rest.split('#').next().unwrap_or(rest);
+    let (authority, path_and_query) = match rest_no_frag.find(['/', '?']) {
+        Some(idx) => {
+            let auth = &rest_no_frag[..idx];
+            let tail = &rest_no_frag[idx..];
+            if tail.starts_with('?') {
+                (auth, format!("/{tail}"))
+            } else {
+                (auth, tail.to_owned())
+            }
+        }
+        None => (rest_no_frag, "/".to_owned()),
     };
     if authority.is_empty() {
         return Err(HttpError::InvalidUrl("empty host".into()));
     }
-    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
-        if !h.contains(']') && p.chars().all(|c| c.is_ascii_digit()) {
-            let port_num = p
-                .parse::<u16>()
-                .map_err(|_| HttpError::InvalidUrl(format!("invalid port: {p}")))?;
-            (h.to_owned(), port_num)
-        } else {
-            (authority.to_owned(), 443)
+    if authority.contains('@') {
+        return Err(HttpError::InvalidUrl(
+            "userinfo (@) is not permitted in URL authority".into(),
+        ));
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err(HttpError::InvalidUrl("unterminated IPv6 literal".into()));
+        };
+        if ipv6.is_empty() {
+            return Err(HttpError::InvalidUrl("empty IPv6 host".into()));
         }
+        let port = if tail.is_empty() {
+            443
+        } else if let Some(p) = tail.strip_prefix(':') {
+            parse_port(p)?
+        } else {
+            return Err(HttpError::InvalidUrl(format!(
+                "invalid IPv6 authority suffix: {tail}"
+            )));
+        };
+        (ipv6.to_owned(), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.is_empty() {
+            return Err(HttpError::InvalidUrl("empty host".into()));
+        }
+        let port = parse_port(p)?;
+        (h.to_owned(), port)
     } else {
         (authority.to_owned(), 443)
     };
+    if host.is_empty() {
+        return Err(HttpError::InvalidUrl("empty host".into()));
+    }
     Ok(ParsedUrl {
         host,
         port,
-        path_and_query: path_and_query.to_owned(),
+        path_and_query,
     })
+}
+
+fn parse_port(p: &str) -> Result<u16, HttpError> {
+    if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(HttpError::InvalidUrl(format!("invalid port: {p}")));
+    }
+    let port_num = p
+        .parse::<u16>()
+        .map_err(|_| HttpError::InvalidUrl(format!("invalid port: {p}")))?;
+    if port_num == 0 {
+        return Err(HttpError::InvalidUrl("port 0 is invalid".into()));
+    }
+    Ok(port_num)
+}
+
+fn validate_header_token(name: &str, value: &str) -> Result<(), HttpError> {
+    if name.is_empty()
+        || name
+            .bytes()
+            .any(|b| b <= 0x20 || b == b':' || b == 0x7F || b == b'\r' || b == b'\n')
+    {
+        return Err(HttpError::Protocol(format!(
+            "invalid header name: {name:?}"
+        )));
+    }
+    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(HttpError::Protocol(format!(
+            "invalid header value for {name:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn is_sensitive_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("client-id")
 }
 
 /// RFC 3986 percent-encoding (preserves unreserved `A-Z a-z 0-9 - _ . ~`).
@@ -164,24 +248,40 @@ impl HttpsClient {
         let mut current_url = url.to_owned();
         let mut current_method = method;
         let mut current_body = body;
+        let mut active_headers: Vec<(&str, &str)> = headers.to_vec();
 
         for _ in 0..=max_redirects {
-            let resp = self.request_once(current_method, &current_url, headers, current_body)?;
+            let prev_parsed = parse_https_url(&current_url)?;
+            let resp =
+                self.request_once(current_method, &current_url, &active_headers, current_body)?;
             if matches!(resp.status, 301 | 302 | 303 | 307 | 308)
                 && let Some(loc) = resp.header("location")
             {
-                if loc.starts_with("https://") {
-                    current_url = loc.to_owned();
+                let next_url = if loc.starts_with("https://") {
+                    loc.to_owned()
                 } else if loc.starts_with('/') {
-                    let parsed = parse_https_url(&current_url)?;
-                    current_url = format!("https://{}:{}{loc}", parsed.host, parsed.port);
+                    if prev_parsed.host.contains(':') {
+                        format!("https://[{}]:{}{loc}", prev_parsed.host, prev_parsed.port)
+                    } else {
+                        format!("https://{}:{}{loc}", prev_parsed.host, prev_parsed.port)
+                    }
                 } else {
                     return Ok(resp);
+                };
+                let next_parsed = parse_https_url(&next_url)?;
+                let same_origin = prev_parsed.host.eq_ignore_ascii_case(&next_parsed.host)
+                    && prev_parsed.port == next_parsed.port;
+                if !same_origin {
+                    active_headers.retain(|(k, _)| !is_sensitive_header(k));
                 }
-                if resp.status == 303 {
+                if resp.status == 303
+                    || (matches!(resp.status, 301 | 302) && current_method == "POST")
+                {
                     current_method = "GET";
                     current_body = None;
+                    active_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
                 }
+                current_url = next_url;
                 continue;
             }
             return Ok(resp);
@@ -196,8 +296,20 @@ impl HttpsClient {
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Result<HttpResponse, HttpError> {
+        if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
+            return Err(HttpError::Protocol(format!(
+                "invalid HTTP method: {method:?}"
+            )));
+        }
+        for (k, v) in headers {
+            validate_header_token(k, v)?;
+        }
         let parsed = parse_https_url(url)?;
-        let addr_str = format!("{}:{}", parsed.host, parsed.port);
+        let addr_str = if parsed.host.contains(':') {
+            format!("[{}]:{}", parsed.host, parsed.port)
+        } else {
+            format!("{}:{}", parsed.host, parsed.port)
+        };
         let addr = addr_str
             .to_socket_addrs()
             .map_err(|source| HttpError::Connect {
@@ -224,9 +336,21 @@ impl HttpsClient {
             .map_err(|e| HttpError::Tls(e.to_string()))?;
         let mut tls = StreamOwned::new(conn, tcp);
 
+        let host_header = if parsed.port == 443 {
+            if parsed.host.contains(':') {
+                format!("[{}]", parsed.host)
+            } else {
+                parsed.host.clone()
+            }
+        } else if parsed.host.contains(':') {
+            format!("[{}]:{}", parsed.host, parsed.port)
+        } else {
+            format!("{}:{}", parsed.host, parsed.port)
+        };
+
         let mut req = format!(
-            "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {DEFAULT_USER_AGENT}\r\nAccept: */*\r\nConnection: close\r\n",
-            parsed.path_and_query, parsed.host
+            "{method} {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {DEFAULT_USER_AGENT}\r\nAccept: */*\r\nConnection: close\r\n",
+            parsed.path_and_query
         );
         for (k, v) in headers {
             req.push_str(k);
@@ -255,13 +379,30 @@ impl Default for HttpsClient {
     }
 }
 
+fn read_line_lossy_bounded<R: BufRead>(
+    br: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, HttpError> {
+    let mut raw = Vec::new();
+    let n = br
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut raw)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if raw.len() > max_bytes {
+        return Err(HttpError::Protocol(
+            "HTTP line exceeds maximum length".into(),
+        ));
+    }
+    Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
+}
+
 pub fn read_http_response<R: Read>(reader: R) -> Result<HttpResponse, HttpError> {
     let mut br = BufReader::new(reader);
-    let mut status_line = String::new();
-    let n = br.read_line(&mut status_line)?;
-    if n == 0 {
+    let Some(status_line) = read_line_lossy_bounded(&mut br, MAX_HEADER_LINE_BYTES)? else {
         return Err(HttpError::Protocol("empty HTTP response".into()));
-    }
+    };
     let status = status_line
         .split_whitespace()
         .nth(1)
@@ -272,18 +413,27 @@ pub fn read_http_response<R: Read>(reader: R) -> Result<HttpResponse, HttpError>
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
 
-    loop {
-        let mut line = String::new();
-        let bytes = br.read_line(&mut line)?;
-        if bytes == 0 || line == "\r\n" || line == "\n" {
+    while let Some(line) = read_line_lossy_bounded(&mut br, MAX_HEADER_LINE_BYTES)? {
+        if line == "\r\n" || line == "\n" {
             break;
+        }
+        if headers.len() >= MAX_HEADERS_COUNT {
+            return Err(HttpError::Protocol("too many HTTP headers".into()));
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if let Some((k, v)) = trimmed.split_once(':') {
             let key = k.trim().to_owned();
             let val = v.trim().to_owned();
             if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse().ok();
+                let parsed_len = val
+                    .parse::<usize>()
+                    .map_err(|_| HttpError::Protocol(format!("invalid Content-Length: {val:?}")))?;
+                if parsed_len > MAX_RESPONSE_BODY_BYTES {
+                    return Err(HttpError::Protocol(format!(
+                        "Content-Length {parsed_len} exceeds {MAX_RESPONSE_BODY_BYTES} byte limit"
+                    )));
+                }
+                content_length = Some(parsed_len);
             } else if key.eq_ignore_ascii_case("transfer-encoding")
                 && val.to_ascii_lowercase().contains("chunked")
             {
@@ -301,7 +451,13 @@ pub fn read_http_response<R: Read>(reader: R) -> Result<HttpResponse, HttpError>
         buf
     } else {
         let mut buf = Vec::new();
-        let _ = br.read_to_end(&mut buf);
+        let mut limited = br.take((MAX_RESPONSE_BODY_BYTES + 1) as u64);
+        limited.read_to_end(&mut buf)?;
+        if buf.len() > MAX_RESPONSE_BODY_BYTES {
+            return Err(HttpError::Protocol(format!(
+                "response body exceeds {MAX_RESPONSE_BODY_BYTES} byte limit"
+            )));
+        }
         buf
     };
 
@@ -314,23 +470,32 @@ pub fn read_http_response<R: Read>(reader: R) -> Result<HttpResponse, HttpError>
 
 fn decode_chunked_body<R: BufRead>(br: &mut R) -> Result<Vec<u8>, HttpError> {
     let mut out = Vec::new();
-    loop {
-        let mut size_line = String::new();
-        let n = br.read_line(&mut size_line)?;
-        if n == 0 {
-            break;
-        }
+    while let Some(size_line) = read_line_lossy_bounded(br, 1024)? {
         let hex = size_line.trim().split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(hex, 16)
             .map_err(|_| HttpError::Protocol(format!("invalid chunk size: {hex:?}")))?;
         if chunk_len == 0 {
             break;
         }
+        let new_len = out
+            .len()
+            .checked_add(chunk_len)
+            .ok_or_else(|| HttpError::Protocol("chunked body size overflow".into()))?;
+        if new_len > MAX_RESPONSE_BODY_BYTES {
+            return Err(HttpError::Protocol(format!(
+                "chunked body exceeds {MAX_RESPONSE_BODY_BYTES} byte limit"
+            )));
+        }
         let start = out.len();
-        out.resize(start + chunk_len, 0);
+        out.resize(new_len, 0);
         br.read_exact(&mut out[start..])?;
         let mut crlf = [0u8; 2];
-        let _ = br.read_exact(&mut crlf);
+        br.read_exact(&mut crlf)?;
+        if crlf != *b"\r\n" {
+            return Err(HttpError::Protocol(
+                "missing CRLF after chunk payload".into(),
+            ));
+        }
     }
     Ok(out)
 }
@@ -347,6 +512,33 @@ mod tests {
         assert_eq!(u.port, 443);
         assert_eq!(u.path_and_query, "/api/channel/hls/test.m3u8?a=1");
         assert_eq!(url_encode("{\"a\":\"b+c\"}"), "%7B%22a%22%3A%22b%2Bc%22%7D");
+
+        let q = parse_https_url("https://example.com?x=1#frag").unwrap();
+        assert_eq!(q.host, "example.com");
+        assert_eq!(q.path_and_query, "/?x=1");
+
+        let v6 = parse_https_url("https://[::1]:8443/live").unwrap();
+        assert_eq!(v6.host, "::1");
+        assert_eq!(v6.port, 8443);
+        assert_eq!(v6.path_and_query, "/live");
+    }
+
+    #[test]
+    fn rejects_crlf_userinfo_and_oversized_http_payloads() {
+        assert!(parse_https_url("https://evil.com/\r\nX-Injected: 1").is_err());
+        assert!(parse_https_url("https://user@evil.com/path").is_err());
+        assert!(validate_header_token("X-Test", "val\r\nEvil: 1").is_err());
+
+        let huge_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 999999999999\r\n\r\n";
+        assert!(read_http_response(Cursor::new(&huge_cl[..])).is_err());
+
+        let overflow_chunk =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n";
+        assert!(read_http_response(Cursor::new(&overflow_chunk[..])).is_err());
+
+        let bad_crlf =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n";
+        assert!(read_http_response(Cursor::new(&bad_crlf[..])).is_err());
     }
 
     #[test]

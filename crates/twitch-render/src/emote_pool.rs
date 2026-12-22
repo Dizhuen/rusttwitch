@@ -82,7 +82,11 @@ impl AtlasPage {
     }
 
     fn try_alloc(&mut self, w: u16, h: u16, frame: u64) -> Option<(u16, u16)> {
-        if w == 0 || h == 0 || w + EMOTE_SLOT_PAD * 2 > EMOTE_ATLAS_DIM {
+        if w == 0
+            || h == 0
+            || w.saturating_add(EMOTE_SLOT_PAD * 2) > EMOTE_ATLAS_DIM
+            || h.saturating_add(EMOTE_SLOT_PAD * 2) > EMOTE_ATLAS_DIM
+        {
             return None;
         }
         // Try fitting into an existing shelf with matching/tall-enough height.
@@ -197,15 +201,20 @@ impl EmoteAtlasPool {
         // All pages full: find the least recently touched page whose active slots are safe to reset
         // (`last_used_frame < current_frame.saturating_sub(2)`) or whose `free_ratio < 0.15`.
         let safe_cutoff = self.current_frame.saturating_sub(2);
+        let non_inflight = |p: usize| {
+            !self
+                .slots
+                .values()
+                .any(|s| s.page as usize == p && !s.stale && s.last_used_frame >= safe_cutoff)
+        };
         let candidate_page = (0..EMOTE_ATLAS_PAGES)
-            .filter(|&p| {
-                let has_inflight = self
-                    .slots
-                    .values()
-                    .any(|s| s.page as usize == p && !s.stale && s.last_used_frame >= safe_cutoff);
-                !has_inflight && self.pages[p].free_ratio() < PAGE_RESET_FREE_RATIO
-            })
-            .min_by_key(|&p| self.pages[p].last_touched_frame);
+            .filter(|&p| non_inflight(p) && self.pages[p].free_ratio() < PAGE_RESET_FREE_RATIO)
+            .min_by_key(|&p| self.pages[p].last_touched_frame)
+            .or_else(|| {
+                (0..EMOTE_ATLAS_PAGES)
+                    .filter(|&p| non_inflight(p))
+                    .min_by_key(|&p| self.pages[p].last_touched_frame)
+            });
 
         let page_idx = candidate_page?;
         self.pages[page_idx].clear();
@@ -304,6 +313,58 @@ mod tests {
                 },
                 64,
                 64
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn handles_u16_max_dimensions_and_fragmentation_reset() {
+        let mut pool = EmoteAtlasPool::new();
+        pool.begin_frame(1);
+        assert!(
+            pool.allocate(
+                EmoteDedupKey {
+                    emote_id: "huge_w".into(),
+                    anim_clock_slot: 0
+                },
+                u16::MAX,
+                32
+            )
+            .is_none()
+        );
+        assert!(
+            pool.allocate(
+                EmoteDedupKey {
+                    emote_id: "huge_h".into(),
+                    anim_clock_slot: 0
+                },
+                32,
+                2000
+            )
+            .is_none()
+        );
+        // Fragment all 4 pages with tall narrow shelves (free_ratio stays well above 0.15)
+        for i in 0..8 {
+            let _ = pool.allocate(
+                EmoteDedupKey {
+                    emote_id: format!("tall_{i}"),
+                    anim_clock_slot: 0,
+                },
+                64,
+                600,
+            );
+        }
+        pool.begin_frame(10);
+        // Must recover by resetting oldest non-inflight page instead of deadlocking.
+        assert!(
+            pool.allocate(
+                EmoteDedupKey {
+                    emote_id: "recover".into(),
+                    anim_clock_slot: 0
+                },
+                64,
+                600
             )
             .is_some()
         );

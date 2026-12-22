@@ -179,34 +179,63 @@ fn main() -> Result<()> {
     }));
 
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--version") {
-        println!("rusttwitch {}", app_version());
-        return Ok(());
-    }
+    let mut self_test = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "RustTwitch {} — Native LG webOS 3.5 Twitch + 7TV TV client
 
-    if args.iter().any(|a| a == "--probe-live") {
-        return run_live_probe();
-    }
+Usage:
+  rusttwitch [OPTIONS]
 
-    if let Some(pos) = args.iter().position(|a| a == "--render-preview")
-        && let Some(out_path) = args.get(pos + 1)
-    {
-        let ui = AppUiState::new(RuntimeDiagnostics {
-            app_version: app_version().to_owned(),
-            ..Default::default()
-        });
-        let mut dl = DrawList::new(Color::TRANSPARENT);
-        build_frame(&ui, &mut dl);
-        let sw = SoftwareRenderer::new();
-        let png = sw.render_to_png(&dl);
-        std::fs::write(out_path, &png)?;
-        println!(
-            "Rendered 1280x720 preview PNG ({} bytes, {} draw cmds) -> {}",
-            png.len(),
-            dl.commands.len(),
-            out_path
-        );
-        return Ok(());
+Options:
+  --version                 Print version and exit
+  --self-test               Run startup invariants and UI tessellation self-test
+  --render-preview <PATH>   Render 1280x720 software preview PNG and exit
+  --probe-live              Query live Twitch GQL directory & Usher HLS master
+  -h, --help                Show this help message",
+                    app_version()
+                );
+                return Ok(());
+            }
+            "--version" => {
+                println!("rusttwitch {}", app_version());
+                return Ok(());
+            }
+            "--probe-live" => {
+                return run_live_probe();
+            }
+            "--render-preview" => {
+                let Some(out_path) = args.get(i + 1) else {
+                    anyhow::bail!("--render-preview requires an output PNG path");
+                };
+                let ui = AppUiState::new(RuntimeDiagnostics {
+                    app_version: app_version().to_owned(),
+                    ..Default::default()
+                });
+                let mut dl = DrawList::new(Color::TRANSPARENT);
+                build_frame(&ui, &mut dl);
+                let sw = SoftwareRenderer::new();
+                let png = sw.render_to_png(&dl);
+                std::fs::write(out_path, &png)?;
+                println!(
+                    "Rendered 1280x720 preview PNG ({} bytes, {} draw cmds) -> {}",
+                    png.len(),
+                    dl.commands.len(),
+                    out_path
+                );
+                return Ok(());
+            }
+            "--self-test" => {
+                self_test = true;
+            }
+            unknown => {
+                anyhow::bail!("Unknown CLI argument: {unknown} (run with --help for usage)");
+            }
+        }
+        i += 1;
     }
 
     let data_dir = persistent_dir();
@@ -226,7 +255,7 @@ fn main() -> Result<()> {
     let _tls = twitch_net::build_tls_client_config();
     assert!(vram_pools_within_budget(), "VRAM budget invariant violated");
 
-    if args.iter().any(|a| a == "--self-test") {
+    if self_test {
         let ui = AppUiState::new(RuntimeDiagnostics {
             app_version: app_version().to_owned(),
             is_webos,
@@ -285,7 +314,7 @@ fn main() -> Result<()> {
         Err(e) => {
             twitch_core::rtw_error!("webos", "WebOsWindow::open failed: {e}");
             twitch_core::logger::flush();
-            return Ok(());
+            anyhow::bail!("WebOsWindow::open failed: {e}");
         }
     };
 
@@ -340,7 +369,7 @@ fn main() -> Result<()> {
                     needs_redraw = true;
                 }
                 NetEvent::DirectoryError(err) => {
-                    ui.directory_status = "Offline / Fallback".into();
+                    ui.set_directory_offline();
                     twitch_core::rtw_warn!("ui", "Directory fallback active: {err}");
                     needs_redraw = true;
                 }
