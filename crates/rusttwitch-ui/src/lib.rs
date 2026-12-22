@@ -1446,11 +1446,15 @@ fn sleep_timer_label(mins: u16, rem_secs: Option<f32>, s: &rusttwitch_core::i18n
 }
 
 fn sleep_tint_rgba(filter: SleepColorFilter) -> Option<Color> {
+    // True B&W / Warm B&W / Warm / RedShift are applied directly to the TV hardware
+    // picture pipeline (color=0, colorTemperature=W40/W50, eyeComfortMode=on) AND to
+    // every GLES2 UI shader — never cover video with a milky translucent wash!
     match filter {
-        SleepColorFilter::Warm => Some([255, 130, 28, 62]),
-        SleepColorFilter::RedShift => Some([195, 24, 10, 96]),
-        SleepColorFilter::WarmGrayscale => Some([220, 148, 68, 48]),
-        SleepColorFilter::None | SleepColorFilter::Grayscale => None,
+        SleepColorFilter::RedShift => Some([180, 18, 4, 68]),
+        SleepColorFilter::Warm => Some([255, 120, 20, 24]),
+        SleepColorFilter::None
+        | SleepColorFilter::Grayscale
+        | SleepColorFilter::WarmGrayscale => None,
     }
 }
 

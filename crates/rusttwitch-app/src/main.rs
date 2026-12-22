@@ -29,7 +29,7 @@ use rusttwitch_ui::{
     UiState, LOGICAL_H, LOGICAL_W,
 };
 use rusttwitch_webos::starfish::{
-    webos_apply_picture_grayscale, webos_enforce_volume_cap, webos_turn_off_screen,
+    webos_apply_sleep_picture, webos_enforce_volume_cap, webos_turn_off_screen,
 };
 use rusttwitch_webos::{Gles2Renderer, PlatformEvent, WebOsWindow};
 
@@ -113,7 +113,7 @@ fn sync_sleep_runtime(
     cfg: &AppConfig,
     active_playback: &Option<ActivePlayback>,
     gl: &mut Gles2Renderer,
-    last_grayscale: &mut bool,
+    last_sleep_pic: &mut (bool, i32, u8),
     last_sent_vol: &mut u8,
 ) {
     let shader_mode = if cfg.sleep_mode {
@@ -123,11 +123,11 @@ fn sync_sleep_runtime(
     };
     gl.set_color_mode(shader_mode);
 
-    let want_gray = cfg.sleep_mode && cfg.sleep_color_filter.is_grayscale();
-    if want_gray != *last_grayscale {
-        *last_grayscale = want_gray;
+    let want_pic = (cfg.sleep_mode, shader_mode, cfg.sleep_dim_pct);
+    if want_pic != *last_sleep_pic {
+        *last_sleep_pic = want_pic;
         thread::spawn(move || {
-            webos_apply_picture_grayscale(want_gray);
+            webos_apply_sleep_picture(want_pic.0, want_pic.1, want_pic.2);
         });
     }
 
@@ -298,7 +298,7 @@ fn main() {
 
     let mut active_playback: Option<ActivePlayback> = None;
     let mut auth_stop: Option<Arc<AtomicBool>> = None;
-    let mut last_grayscale = false;
+    let mut last_sleep_pic = (false, 0i32, 0u8);
     let mut last_sent_vol = 100u8;
     let mut last_vol_cap_check = Instant::now();
     let has_luna_send = std::path::Path::new("/usr/bin/luna-send").exists();
@@ -551,7 +551,7 @@ fn main() {
             &cfg,
             &active_playback,
             &mut gl,
-            &mut last_grayscale,
+            &mut last_sleep_pic,
             &mut last_sent_vol,
         );
 
@@ -649,8 +649,8 @@ fn main() {
         }
     }
 
-    if last_grayscale {
-        webos_apply_picture_grayscale(false);
+    if last_sleep_pic.0 {
+        webos_apply_sleep_picture(false, 0, 0);
     }
     if cfg_dirty {
         let _ = cfg.save_to(&cfg_dir);

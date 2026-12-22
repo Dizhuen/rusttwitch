@@ -544,10 +544,10 @@ precision mediump float;
 #endif
 uniform int u_color_mode;
 vec3 sleep_fx(vec3 c) {
-    if (u_color_mode == 1) return vec3(c.r, c.g * 0.84, c.b * 0.58);
-    if (u_color_mode == 2) return vec3(c.r * 0.96, c.g * 0.42, c.b * 0.22);
+    if (u_color_mode == 1) return vec3(min(1.0, c.r * 1.06), c.g * 0.78, c.b * 0.42);
+    if (u_color_mode == 2) { float y = dot(c, vec3(0.55, 0.35, 0.10)); return vec3(min(1.0, max(c.r, y) * 1.05), c.g * 0.28, c.b * 0.08); }
     if (u_color_mode == 3) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y); }
-    if (u_color_mode == 4) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y, y * 0.87, y * 0.68); }
+    if (u_color_mode == 4) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y * 1.04, y * 0.84, y * 0.56); }
     return c;
 }
 varying vec4 v_col;
@@ -568,10 +568,10 @@ precision mediump float;
 #endif
 uniform int u_color_mode;
 vec3 sleep_fx(vec3 c) {
-    if (u_color_mode == 1) return vec3(c.r, c.g * 0.84, c.b * 0.58);
-    if (u_color_mode == 2) return vec3(c.r * 0.96, c.g * 0.42, c.b * 0.22);
+    if (u_color_mode == 1) return vec3(min(1.0, c.r * 1.06), c.g * 0.78, c.b * 0.42);
+    if (u_color_mode == 2) { float y = dot(c, vec3(0.55, 0.35, 0.10)); return vec3(min(1.0, max(c.r, y) * 1.05), c.g * 0.28, c.b * 0.08); }
     if (u_color_mode == 3) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y); }
-    if (u_color_mode == 4) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y, y * 0.87, y * 0.68); }
+    if (u_color_mode == 4) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y * 1.04, y * 0.84, y * 0.56); }
     return c;
 }
 varying vec4 v_col;
@@ -617,10 +617,10 @@ precision mediump float;
 uniform sampler2D u_tex;
 uniform int u_color_mode;
 vec3 sleep_fx(vec3 c) {
-    if (u_color_mode == 1) return vec3(c.r, c.g * 0.84, c.b * 0.58);
-    if (u_color_mode == 2) return vec3(c.r * 0.96, c.g * 0.42, c.b * 0.22);
+    if (u_color_mode == 1) return vec3(min(1.0, c.r * 1.06), c.g * 0.78, c.b * 0.42);
+    if (u_color_mode == 2) { float y = dot(c, vec3(0.55, 0.35, 0.10)); return vec3(min(1.0, max(c.r, y) * 1.05), c.g * 0.28, c.b * 0.08); }
     if (u_color_mode == 3) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y); }
-    if (u_color_mode == 4) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y, y * 0.87, y * 0.68); }
+    if (u_color_mode == 4) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y * 1.04, y * 0.84, y * 0.56); }
     return c;
 }
 varying vec2 v_uv;
@@ -650,10 +650,10 @@ precision mediump float;
 uniform sampler2D u_tex;
 uniform int u_color_mode;
 vec3 sleep_fx(vec3 c) {
-    if (u_color_mode == 1) return vec3(c.r, c.g * 0.84, c.b * 0.58);
-    if (u_color_mode == 2) return vec3(c.r * 0.96, c.g * 0.42, c.b * 0.22);
+    if (u_color_mode == 1) return vec3(min(1.0, c.r * 1.06), c.g * 0.78, c.b * 0.42);
+    if (u_color_mode == 2) { float y = dot(c, vec3(0.55, 0.35, 0.10)); return vec3(min(1.0, max(c.r, y) * 1.05), c.g * 0.28, c.b * 0.08); }
     if (u_color_mode == 3) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y); }
-    if (u_color_mode == 4) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y, y * 0.87, y * 0.68); }
+    if (u_color_mode == 4) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y * 1.04, y * 0.84, y * 0.56); }
     return c;
 }
 varying vec2 v_uv;
@@ -669,10 +669,10 @@ precision mediump float;
 uniform sampler2D u_tex;
 uniform int u_color_mode;
 vec3 sleep_fx(vec3 c) {
-    if (u_color_mode == 1) return vec3(c.r, c.g * 0.84, c.b * 0.58);
-    if (u_color_mode == 2) return vec3(c.r * 0.96, c.g * 0.42, c.b * 0.22);
+    if (u_color_mode == 1) return vec3(min(1.0, c.r * 1.06), c.g * 0.78, c.b * 0.42);
+    if (u_color_mode == 2) { float y = dot(c, vec3(0.55, 0.35, 0.10)); return vec3(min(1.0, max(c.r, y) * 1.05), c.g * 0.28, c.b * 0.08); }
     if (u_color_mode == 3) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y); }
-    if (u_color_mode == 4) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y, y * 0.87, y * 0.68); }
+    if (u_color_mode == 4) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y * 1.04, y * 0.84, y * 0.56); }
     return c;
 }
 varying vec2 v_uv;

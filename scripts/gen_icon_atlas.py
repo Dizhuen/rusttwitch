@@ -39,28 +39,47 @@ def draw_icon(ctx, name, cx, cy, r):
     ctx.set_source_rgba(1.0, 1.0, 1.0, 1.0)
 
     if name == "TwitchLogo":
-        # Stylized Twitch glitch speech bubble
-        ctx.set_source_rgba(0.569, 0.275, 1.0, 1.0)  # #9146FF
-        ctx.move_to(-r * 0.65, -r * 0.80)
-        ctx.line_to(r * 0.80, -r * 0.80)
-        ctx.line_to(r * 0.80, r * 0.25)
-        ctx.line_to(r * 0.30, r * 0.75)
-        ctx.line_to(-r * 0.10, r * 0.75)
-        ctx.line_to(-r * 0.40, r * 0.95)
-        ctx.line_to(-r * 0.40, r * 0.75)
-        ctx.line_to(-r * 0.80, r * 0.75)
-        ctx.line_to(-r * 0.80, -r * 0.50)
-        ctx.close_path()
+        # Crisp flat 20x20 pixel-art Twitch mascot with ^^ eyes (identical to webOS launcher icon)
+        sprite = [
+            "....................",
+            "....................",
+            "....OOOOOOOOOOOOOO..",
+            "...OOWWWWWWWWWWWWO..",
+            "..OOWWWWWWWWWWWWWO..",
+            "..OWWWWWWWWWWWWWWO..",
+            "..OWWWWWWWWWWWWWWO..",
+            "..OWWWOWWWWWOWWWWO..",
+            "..OWWOWOWWWOWOWWWO..",
+            "..OWWWWWWWWWWWWWWO..",
+            "..OWWWWWWWWWWWWWWO..",
+            "..OWWWWWWWWWWWWWWO..",
+            "..OWWWWWWWWWWWWWWO..",
+            "..OWWWWWWWWWWWWWOO..",
+            "..OOOOOWWWWWWWWOO...",
+            "......OWWWWWWWOO....",
+            "......OWWOOOOOO.....",
+            "......OOO...........",
+            "....................",
+            "....................",
+        ]
+        ctx.set_antialias(cairo.ANTIALIAS_NONE)
+        px = 3.0
+        ox = -30.0
+        oy = -30.0
+        # Flat #9146FF square tile behind sprite
+        ctx.set_source_rgba(145.0 / 255.0, 70.0 / 255.0, 1.0, 1.0)
+        ctx.rectangle(ox, oy, 60.0, 60.0)
         ctx.fill()
-        # Inner screen
-        ctx.set_source_rgba(1.0, 1.0, 1.0, 1.0)
-        ctx.rectangle(-r * 0.48, -r * 0.58, r * 1.05, r * 0.82)
-        ctx.fill()
-        # Glitch eyes
-        ctx.set_source_rgba(0.569, 0.275, 1.0, 1.0)
-        ctx.rectangle(-r * 0.08, -r * 0.36, r * 0.18, r * 0.42)
-        ctx.rectangle(r * 0.26, -r * 0.36, r * 0.18, r * 0.42)
-        ctx.fill()
+        for sy, row in enumerate(sprite):
+            for sx, ch in enumerate(row):
+                if ch == "O":
+                    ctx.set_source_rgba(24.0 / 255.0, 24.0 / 255.0, 27.0 / 255.0, 1.0)
+                elif ch == "W":
+                    ctx.set_source_rgba(1.0, 1.0, 1.0, 1.0)
+                else:
+                    continue
+                ctx.rectangle(ox + sx * px, oy + sy * px, px, px)
+                ctx.fill()
     elif name == "Home":
         ctx.move_to(0, -r * 0.75)
         ctx.line_to(r * 0.78, -r * 0.05)

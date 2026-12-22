@@ -754,16 +754,152 @@ impl Drop for StarfishSession {
 }
 
 
-/// Best-effort LG webOS Luna Service call via `/usr/bin/luna-send` (no-op on desktop Linux).
+/// Best-effort LG webOS Luna Service call (tries private `luna-send` first, then
+/// `luna-send-pub -a org.rusttwitch.app` for sandboxed DevMode apps).
 fn run_luna(uri: &str, payload: &str) -> Option<String> {
-    if !std::path::Path::new("/usr/bin/luna-send").exists() {
-        return None;
+    for (bin, args) in [
+        ("/usr/bin/luna-send", vec!["-n", "1", "-f", uri, payload]),
+        (
+            "/usr/bin/luna-send-pub",
+            vec!["-n", "1", "-a", "org.rusttwitch.app", uri, payload],
+        ),
+    ] {
+        if !std::path::Path::new(bin).exists() {
+            continue;
+        }
+        if let Ok(out) = std::process::Command::new(bin).args(&args).output() {
+            if let Ok(text) = String::from_utf8(out.stdout) {
+                if text.contains("\"returnValue\":true")
+                    || text.contains("\"returnValue\": true")
+                {
+                    return Some(text);
+                }
+            }
+        }
     }
-    let out = std::process::Command::new("/usr/bin/luna-send")
-        .args(["-n", "1", uri, payload])
-        .output()
-        .ok()?;
-    String::from_utf8(out.stdout).ok()
+    None
+}
+
+fn extract_json_str_or_num(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let rest = &json[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let val = rest[colon + 1..].trim_start();
+    if let Some(after_q) = val.strip_prefix('"') {
+        let end = after_q.find('"')?;
+        Some(after_q[..end].to_string())
+    } else {
+        let end = val
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+            .unwrap_or(val.len());
+        if end == 0 {
+            None
+        } else {
+            Some(val[..end].to_string())
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SavedTvPicture {
+    color: String,
+    color_temp: String,
+    backlight: String,
+    eye_comfort: String,
+}
+
+static SAVED_TV_PICTURE: std::sync::Mutex<Option<SavedTvPicture>> = std::sync::Mutex::new(None);
+
+fn set_picture_settings(settings_json: &str) {
+    let payload = format!(r#"{{"category":"picture","settings":{settings_json}}}"#);
+    if run_luna("luna://com.webos.settingsservice/setSystemSettings", &payload).is_some() {
+        return;
+    }
+    let _ = run_luna("luna://com.webos.service.settings/setSystemSettings", &payload);
+}
+
+/// Applies genuine hardware TV picture settings on LG webOS 3.5 so Sleep Mode color
+/// filters (true 0-saturation B&W, Warm W40/W50, RedShift, Warm B&W) and backlight dimming
+/// transform the Starfish hardware video plane itself — saving & restoring the user's exact
+/// original TV picture settings when Sleep Mode turns off or the app exits.
+pub fn webos_apply_sleep_picture(active: bool, color_mode: i32, dim_pct: u8) {
+    if !std::path::Path::new("/usr/bin/luna-send").exists()
+        && !std::path::Path::new("/usr/bin/luna-send-pub").exists()
+    {
+        return;
+    }
+
+    if !active {
+        let saved = SAVED_TV_PICTURE.lock().ok().and_then(|mut g| g.take());
+        if let Some(orig) = saved {
+            let mut parts = Vec::new();
+            parts.push(format!(r#""color":"{}""#, orig.color));
+            if !orig.color_temp.is_empty() {
+                parts.push(format!(r#""colorTemperature":"{}""#, orig.color_temp));
+            }
+            if !orig.backlight.is_empty() {
+                parts.push(format!(r#""backlight":"{}""#, orig.backlight));
+            }
+            if !orig.eye_comfort.is_empty() {
+                parts.push(format!(r#""eyeComfortMode":"{}""#, orig.eye_comfort));
+            }
+            set_picture_settings(&format!("{{{}}}", parts.join(",")));
+        }
+        return;
+    }
+
+    let orig = {
+        let mut guard = match SAVED_TV_PICTURE.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if guard.is_none() {
+            let q = r#"{"category":"picture","keys":["color","colorTemperature","backlight","eyeComfortMode"]}"#;
+            let reply = run_luna("luna://com.webos.settingsservice/getSystemSettings", q)
+                .or_else(|| run_luna("luna://com.webos.service.settings/getSystemSettings", q));
+            let snap = if let Some(r) = reply {
+                SavedTvPicture {
+                    color: extract_json_str_or_num(&r, "color").unwrap_or_else(|| "50".into()),
+                    color_temp: extract_json_str_or_num(&r, "colorTemperature")
+                        .unwrap_or_else(|| "0".into()),
+                    backlight: extract_json_str_or_num(&r, "backlight")
+                        .unwrap_or_else(|| "80".into()),
+                    eye_comfort: extract_json_str_or_num(&r, "eyeComfortMode")
+                        .unwrap_or_else(|| "off".into()),
+                }
+            } else {
+                SavedTvPicture {
+                    color: "50".into(),
+                    color_temp: "0".into(),
+                    backlight: "80".into(),
+                    eye_comfort: "off".into(),
+                }
+            };
+            *guard = Some(snap);
+        }
+        guard.clone().unwrap()
+    };
+
+    let (color_val, temp_val, eye_val) = match color_mode {
+        1 => ("42".to_string(), "W40".to_string(), "on".to_string()),
+        2 => ("30".to_string(), "W50".to_string(), "on".to_string()),
+        3 => ("0".to_string(), orig.color_temp.clone(), "off".to_string()),
+        4 => ("0".to_string(), "W50".to_string(), "on".to_string()),
+        _ => (
+            orig.color.clone(),
+            orig.color_temp.clone(),
+            orig.eye_comfort.clone(),
+        ),
+    };
+
+    let orig_bl: i32 = orig.backlight.parse().unwrap_or(80).clamp(0, 100);
+    let target_bl = ((orig_bl * (100 - dim_pct.min(100) as i32)) / 100).clamp(0, 100);
+
+    let settings = format!(
+        r#"{{"color":"{color_val}","colorTemperature":"{temp_val}","backlight":"{target_bl}","eyeComfortMode":"{eye_val}"}}"#
+    );
+    set_picture_settings(&settings);
 }
 
 /// Enforces a hard TV speaker/headphone volume ceiling on LG webOS via `com.webos.audio`.
@@ -772,14 +908,8 @@ pub fn webos_enforce_volume_cap(cap_pct: u8) {
     let Some(reply) = run_luna("luna://com.webos.audio/getVolume", "{}") else {
         return;
     };
-    if let Some(pos) = reply.find("\"volume\"") {
-        let rest = &reply[pos + 8..];
-        let digits: String = rest
-            .chars()
-            .skip_while(|c| !c.is_ascii_digit())
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        if let Ok(cur) = digits.parse::<i32>() {
+    if let Some(cur_str) = extract_json_str_or_num(&reply, "volume") {
+        if let Ok(cur) = cur_str.parse::<i32>() {
             if cur > cap {
                 let _ = run_luna(
                     "luna://com.webos.audio/setVolume",
@@ -790,21 +920,16 @@ pub fn webos_enforce_volume_cap(cap_pct: u8) {
     }
 }
 
-/// Best-effort LG webOS hardware picture saturation toggle (`color: 0` for B&W, `50` for normal).
-pub fn webos_apply_picture_grayscale(grayscale: bool) {
-    let color = if grayscale { 0 } else { 50 };
-    let _ = run_luna(
-        "luna://com.webos.settingsservice/setSystemSettings",
-        &format!(r#"{{"category":"picture","settings":{{"color":"{color}"}}}}"#),
-    );
-}
-
 /// Best-effort LG webOS TV screen-off on sleep timer expiry.
 pub fn webos_turn_off_screen() {
-    let _ = run_luna(
+    if run_luna(
         "luna://com.webos.service.tvpower/power/turnOffScreen",
         r#"{"standbyMode":"active"}"#,
-    );
+    )
+    .is_none()
+    {
+        set_picture_settings(r#"{"energySaving":"screen_off"}"#);
+    }
 }
 
 #[cfg(test)]

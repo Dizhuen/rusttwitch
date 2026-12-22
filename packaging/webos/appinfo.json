@@ -5,9 +5,9 @@
   "type": "native",
   "main": "rusttwitch",
   "title": "RustTwitch",
-  "icon": "icon.png",
-  "largeIcon": "largeIcon.png",
-  "splashBackground": "splash.png",
+  "icon": "icon_v2.png",
+  "largeIcon": "largeIcon_v2.png",
+  "splashBackground": "splash_v2.png",
   "iconColor": "#9146FF",
   "bgColor": "#0E0E10",
   "resolution": "1280x720",
@@ -16,6 +16,9 @@
     "time.query",
     "activity.operation",
     "media.operation",
-    "audio.operation"
+    "audio.operation",
+    "settings.query",
+    "settings.write",
+    "tvpower.operation"
   ]
 }

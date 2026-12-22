@@ -1,56 +1,52 @@
 #!/usr/bin/env python3
-"""Generates higher-resolution crisp pixel-art webOS 3.5 icons & splash for RustTwitch.
+"""Generates ultra-crisp flat 20x20 pixel-art webOS 3.5 icons & splash for RustTwitch.
 
-26x26 pixel-art Twitch speech-bubble mascot with cute `^^` happy eyes,
-scaled with nearest-neighbor crispness to:
-  - icon.png      (80x80)
-  - largeIcon.png (130x130)
-  - splash.png    (1280x720)
+Zero gradients, zero smooth corners, zero shading clutter — pure 3-color flat pixel art
+with exact integer pixel scaling:
+  - icon_v2.png      (80x80,   4x4 px per sprite cell)
+  - largeIcon_v2.png (130x130, 6x6 px per sprite cell, centered on flat #9146FF)
+  - splash_v2.png    (1280x720, 12x12 px per sprite cell on flat #0E0E10)
+Also writes legacy names (icon.png, largeIcon.png, splash.png) for compatibility.
 """
 import os
 import struct
 import sys
 import zlib
 
-# 26x26 pixel-art sprite ('.' = background tile)
+# Pure 20x20 flat pixel-art Twitch speech-bubble mascot with crisp `^^` happy eyes.
 # Legend:
-#   O = dark outline (#1A122B)
-#   W = pure white face (#FFFFFF)
-#   S = soft lavender inner shading (#DCD0FF)
-#   E = happy ^^ eye (#2D1657)
-#   B = soft pink pixel blush (#FF9ECA)
-#   H = subtle sparkle/highlight (#C9A7FF)
-#   D = drop shadow on purple tile (#5E22C8)
-SPRITE_26 = [
-    "..........................",
-    "..........................",
-    ".....OOOOOOOOOOOOOOOOO....",
-    "....OSSSSSSSSSSSSSSSSOO...",
-    "....OSWWWWWWWWWWWWWWWSO...",
-    "...OOSWWWWWWWWWWWWWWWSOD..",
-    "...OSWWWWWWWWWWWWWWWWWSOD.",
-    "...OSWWWWWWWWWWWWWWWWWSOD.",
-    "...OSWWWWEWWWWWWWEWWWWSOD.",
-    "...OSWWWEWEWWWWWEWEWWWSOD.",
-    "...OSWWEWWWEWWWEWWWEWWSOD.",
-    "...OSWWWWWWWWWWWWWWWWWSOD.",
-    "...OSWWBBWWWWWWWWWBBWWSOD.",
-    "...OSWWWWWWWWWWWWWWWWWSOD.",
-    "...OSWWWWWWWWWWWWWWWWWSOD.",
-    "...OSWWWWWWWWWWWWWWWWWSOD.",
-    "...OSWWWWWWWWWWWWWWWWWSOD.",
-    "...OSWWWWWWWWWWWWWWWWSOOD.",
-    "...OSSSSSWWWWWWWWWWWWSOD..",
-    "...OOOOOOSWWWWWWWWWWSOOD..",
-    ".......OOSWWWWWWWWWSOOD...",
-    ".......OSWWOOOOOOOOOOD....",
-    ".......OSWO.DDDDDDDDD.....",
-    ".......OOO................",
-    "..........................",
-    "..........................",
+#   . = background (#9146FF on icon tile, #0E0E10 on splash)
+#   O = crisp dark outline & ^^ eyes (#18181B)
+#   W = pure flat white (#FFFFFF)
+SPRITE_20 = [
+    "....................",
+    "....................",
+    "....OOOOOOOOOOOOOO..",
+    "...OOWWWWWWWWWWWWO..",
+    "..OOWWWWWWWWWWWWWO..",
+    "..OWWWWWWWWWWWWWWO..",
+    "..OWWWWWWWWWWWWWWO..",
+    "..OWWWOWWWWWOWWWWO..",
+    "..OWWOWOWWWOWOWWWO..",
+    "..OWWWWWWWWWWWWWWO..",
+    "..OWWWWWWWWWWWWWWO..",
+    "..OWWWWWWWWWWWWWWO..",
+    "..OWWWWWWWWWWWWWWO..",
+    "..OWWWWWWWWWWWWWOO..",
+    "..OOOOOWWWWWWWWOO...",
+    "......OWWWWWWWOO....",
+    "......OWWOOOOOO.....",
+    "......OOO...........",
+    "....................",
+    "....................",
 ]
 
-assert len(SPRITE_26) == 26 and all(len(r) == 26 for r in SPRITE_26)
+assert len(SPRITE_20) == 20 and all(len(r) == 20 for r in SPRITE_20)
+
+BG_PURPLE = (145, 70, 255)   # #9146FF
+BG_SPLASH = (14, 14, 16)     # #0E0E10
+OUTLINE = (24, 24, 27)       # #18181B
+WHITE = (255, 255, 255)      # #FFFFFF
 
 
 def write_png(path, w, h, rgb_fn):
@@ -58,7 +54,7 @@ def write_png(path, w, h, rgb_fn):
     for y in range(h):
         raw.append(0)
         for x in range(w):
-            r, g, b = rgb_fn(x, y, w, h)
+            r, g, b = rgb_fn(x, y)
             raw.extend((r, g, b, 255))
 
     def chunk(tag, data):
@@ -80,78 +76,36 @@ def write_png(path, w, h, rgb_fn):
         f.write(png)
 
 
-def tile_bg(px, py, grid_n, is_splash):
-    if is_splash:
-        return (11, 12, 16)
-    # Crisp pixel-art Twitch purple tile with subtle stepped border bevel
-    if px == 0 or py == 0:
-        return (169, 112, 255)  # top-left pixel highlight
-    if px == grid_n - 1 or py == grid_n - 1:
-        return (104, 42, 214)   # bottom-right pixel bevel
-    # Subtle vertical purple gradient quantized to pixel grid
-    t = py / max(1, grid_n - 1)
-    r = int(154 - 22 * t)
-    g = int(80 - 20 * t)
-    b = int(255 - 12 * t)
-    return (r, g, b)
-
-
-PALETTE = {
-    "O": (26, 18, 43),
-    "W": (255, 255, 255),
-    "S": (220, 208, 255),
-    "E": (45, 22, 87),
-    "B": (255, 158, 202),
-    "H": (201, 167, 255),
-    "D": (94, 34, 200),
-}
-
-
-def sample_icon(x, y, w, h):
-    # Map icon pixels cleanly onto the 26x26 pixel-art grid
-    gx = min(25, (x * 26) // w)
-    gy = min(25, (y * 26) // h)
-    ch = SPRITE_26[gy][gx]
-    if ch == ".":
-        return tile_bg(gx, gy, 26, False)
-    return PALETTE[ch]
-
-
-def sample_splash(x, y, w, h):
-    # Centered 26x26 mascot at 10px per sprite pixel (260x260) on #0B0C10 dark slate
-    scale = 10
-    box = 26 * scale
+def make_sampler(w, h, scale, bg_rgb):
+    box = 20 * scale
     ox = (w - box) // 2
     oy = (h - box) // 2
-    if ox <= x < ox + box and oy <= y < oy + box:
-        gx = (x - ox) // scale
-        gy = (y - oy) // scale
-        ch = SPRITE_26[gy][gx]
-        if ch == "D":
-            return (22, 18, 34)
-        if ch != ".":
-            return PALETTE[ch]
-    # Subtle radial purple ambient glow behind mascot
-    dx = (x - w * 0.5) / 260.0
-    dy = (y - h * 0.5) / 260.0
-    d2 = dx * dx + dy * dy
-    if d2 < 1.0:
-        glow = (1.0 - d2) * (1.0 - d2) * 0.16
-        return (
-            min(255, int(11 + 145 * glow)),
-            min(255, int(12 + 70 * glow)),
-            min(255, int(16 + 255 * glow)),
-        )
-    return (11, 12, 16)
+
+    def sample(x, y):
+        if ox <= x < ox + box and oy <= y < oy + box:
+            ch = SPRITE_20[(y - oy) // scale][(x - ox) // scale]
+            if ch == "O":
+                return OUTLINE
+            if ch == "W":
+                return WHITE
+        return bg_rgb
+
+    return sample
 
 
 def main():
     out_dir = sys.argv[1] if len(sys.argv) > 1 else "dist/icons"
     os.makedirs(out_dir, exist_ok=True)
-    write_png(os.path.join(out_dir, "icon.png"), 80, 80, sample_icon)
-    write_png(os.path.join(out_dir, "largeIcon.png"), 130, 130, sample_icon)
-    write_png(os.path.join(out_dir, "splash.png"), 1280, 720, sample_splash)
-    print(f"Generated crisp 26x26 pixel-art webOS icons in {out_dir}")
+    # 80x80: exact 4x4 integer pixels
+    for name in ("icon_v2.png", "icon.png"):
+        write_png(os.path.join(out_dir, name), 80, 80, make_sampler(80, 80, 4, BG_PURPLE))
+    # 130x130: exact 6x6 integer pixels centered on flat #9146FF
+    for name in ("largeIcon_v2.png", "largeIcon.png"):
+        write_png(os.path.join(out_dir, name), 130, 130, make_sampler(130, 130, 6, BG_PURPLE))
+    # 1280x720: exact 12x12 integer pixels centered on flat #0E0E10
+    for name in ("splash_v2.png", "splash.png"):
+        write_png(os.path.join(out_dir, name), 1280, 720, make_sampler(1280, 720, 12, BG_SPLASH))
+    print(f"Generated flat 20x20 pixel-art webOS icons in {out_dir}")
 
 
 if __name__ == "__main__":
