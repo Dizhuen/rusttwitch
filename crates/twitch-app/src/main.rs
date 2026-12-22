@@ -171,6 +171,66 @@ fn run_live_probe() -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CliOptions {
+    show_help: bool,
+    show_version: bool,
+    probe_live: bool,
+    self_test: bool,
+    render_preview: Option<String>,
+    initial_stream_url: Option<String>,
+    webos_launch_params: Vec<String>,
+}
+
+fn parse_cli_args(args: &[String], is_webos: bool) -> Result<CliOptions> {
+    let mut opts = CliOptions::default();
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                opts.show_help = true;
+                return Ok(opts);
+            }
+            "--version" => {
+                opts.show_version = true;
+                return Ok(opts);
+            }
+            "--probe-live" => {
+                opts.probe_live = true;
+                return Ok(opts);
+            }
+            "--render-preview" => {
+                let Some(out_path) = args.get(i + 1) else {
+                    anyhow::bail!("--render-preview requires an output PNG path");
+                };
+                opts.render_preview = Some(out_path.clone());
+                return Ok(opts);
+            }
+            "--self-test" => {
+                opts.self_test = true;
+            }
+            "--stream-url" => {
+                let Some(url) = args.get(i + 1) else {
+                    anyhow::bail!("--stream-url requires an HLS URL");
+                };
+                opts.initial_stream_url = Some(url.clone());
+                i += 1;
+            }
+            other => {
+                // LG webOS SAM launches native apps with a positional JSON params argument
+                // (e.g. `{}` or `{"launchedFrom":"home"}`) and may pass platform flags.
+                // Never abort startup on webOS or on positional/JSON launch params.
+                if !is_webos && other.starts_with('-') {
+                    anyhow::bail!("Unknown CLI argument: {other} (run with --help for usage)");
+                }
+                opts.webos_launch_params.push(other.to_owned());
+            }
+        }
+        i += 1;
+    }
+    Ok(opts)
+}
+
 fn main() -> Result<()> {
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("{info}");
@@ -180,15 +240,25 @@ fn main() -> Result<()> {
         eprintln!("[RustTwitch PANIC] {msg}");
     }));
 
+    if let Err(err) = run() {
+        let msg = format!("{err:#}");
+        let _ = std::fs::write("/tmp/rusttwitch_crash.log", format!("{msg}\n"));
+        twitch_core::logger::log_line("ERROR", "fatal", &msg);
+        twitch_core::logger::flush();
+        eprintln!("[RustTwitch FATAL] {msg}");
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn run() -> Result<()> {
+    let is_webos = is_webos_runtime();
     let args: Vec<String> = std::env::args().collect();
-    let mut self_test = false;
-    let mut initial_stream_url: Option<String> = None;
-    let mut i = 1usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--help" | "-h" => {
-                println!(
-                    "RustTwitch {} — Native LG webOS 3.5 Twitch + 7TV TV client
+    let cli = parse_cli_args(&args, is_webos)?;
+
+    if cli.show_help {
+        println!(
+            "RustTwitch {} — Native LG webOS 3.5 Twitch + 7TV TV client
 
 Usage:
   rusttwitch [OPTIONS]
@@ -200,65 +270,49 @@ Options:
   --probe-live              Query live Twitch GQL directory & Usher HLS master
   --stream-url <URL>        Open player directly on a live HLS master/media URL
   -h, --help                Show this help message",
-                    app_version()
-                );
-                return Ok(());
-            }
-            "--version" => {
-                println!("rusttwitch {}", app_version());
-                return Ok(());
-            }
-            "--probe-live" => {
-                return run_live_probe();
-            }
-            "--render-preview" => {
-                let Some(out_path) = args.get(i + 1) else {
-                    anyhow::bail!("--render-preview requires an output PNG path");
-                };
-                let ui = AppUiState::new(RuntimeDiagnostics {
-                    app_version: app_version().to_owned(),
-                    ..Default::default()
-                });
-                let mut dl = DrawList::new(Color::TRANSPARENT);
-                build_frame(&ui, &mut dl);
-                let sw = SoftwareRenderer::new();
-                let png = sw.render_to_png(&dl);
-                std::fs::write(out_path, &png)?;
-                println!(
-                    "Rendered 1280x720 preview PNG ({} bytes, {} draw cmds) -> {}",
-                    png.len(),
-                    dl.commands.len(),
-                    out_path
-                );
-                return Ok(());
-            }
-            "--self-test" => {
-                self_test = true;
-            }
-            "--stream-url" => {
-                let Some(url) = args.get(i + 1) else {
-                    anyhow::bail!("--stream-url requires an HLS URL");
-                };
-                initial_stream_url = Some(url.clone());
-                i += 1;
-            }
-            unknown => {
-                anyhow::bail!("Unknown CLI argument: {unknown} (run with --help for usage)");
-            }
-        }
-        i += 1;
+            app_version()
+        );
+        return Ok(());
     }
+    if cli.show_version {
+        println!("rusttwitch {}", app_version());
+        return Ok(());
+    }
+    if cli.probe_live {
+        return run_live_probe();
+    }
+    if let Some(out_path) = cli.render_preview {
+        let ui = AppUiState::new(RuntimeDiagnostics {
+            app_version: app_version().to_owned(),
+            ..Default::default()
+        });
+        let mut dl = DrawList::new(Color::TRANSPARENT);
+        build_frame(&ui, &mut dl);
+        let sw = SoftwareRenderer::new();
+        let png = sw.render_to_png(&dl);
+        std::fs::write(&out_path, &png)?;
+        println!(
+            "Rendered 1280x720 preview PNG ({} bytes, {} draw cmds) -> {}",
+            png.len(),
+            dl.commands.len(),
+            out_path
+        );
+        return Ok(());
+    }
+
+    let self_test = cli.self_test;
+    let initial_stream_url = cli.initial_stream_url;
 
     let data_dir = persistent_dir();
     let log_path = twitch_core::logger::init(&data_dir);
-    let is_webos = is_webos_runtime();
     twitch_core::rtw_info!(
         "app",
-        "RustTwitch v{} starting (webos={}, data_dir={}, log={})",
+        "RustTwitch v{} starting (webos={}, data_dir={}, log={}, launch_params={:?})",
         app_version(),
         is_webos,
         data_dir.display(),
-        log_path.display()
+        log_path.display(),
+        cli.webos_launch_params
     );
 
     let cfg = SevenTvConfigV1::default();
@@ -633,4 +687,29 @@ Options:
     twitch_core::rtw_info!("app", "RustTwitch exited cleanly");
     twitch_core::logger::flush();
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::parse_cli_args;
+
+    #[test]
+    fn accepts_webos_sam_json_launch_params() {
+        let args = vec![
+            "rusttwitch".into(),
+            r#"{"launchedFrom":"home"}"#.into(),
+            "--self-test".into(),
+        ];
+        let opts = parse_cli_args(&args, false).expect("SAM JSON params must not fail");
+        assert!(opts.self_test);
+        assert_eq!(opts.webos_launch_params, vec![r#"{"launchedFrom":"home"}"#]);
+
+        let webos_args = vec!["rusttwitch".into(), "{}".into(), "--webos-internal".into()];
+        let wopts =
+            parse_cli_args(&webos_args, true).expect("webOS runtime must never reject args");
+        assert_eq!(wopts.webos_launch_params.len(), 2);
+
+        let bad_desktop = vec!["rusttwitch".into(), "--unknown-flag".into()];
+        assert!(parse_cli_args(&bad_desktop, false).is_err());
+    }
 }

@@ -386,7 +386,6 @@ impl WebOsWindow {
             for (k, v) in [
                 ("SDL_WEBOS_ACCESS_POLICY_KEYS_BACK", "true"),
                 ("SDL_WEBOS_ACCESS_POLICY_KEYS_EXIT", "true"),
-                ("SDL_WEBOS_ACCESS_POLICY_RIBBON", "false"),
             ] {
                 let ck = CString::new(k).map_err(|e| e.to_string())?;
                 let cv = CString::new(v).map_err(|e| e.to_string())?;
