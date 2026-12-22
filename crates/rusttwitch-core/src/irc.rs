@@ -245,7 +245,7 @@ impl TwitchWsClient {
             "Connection: Upgrade\r\n",
             "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
             "Sec-WebSocket-Version: 13\r\n",
-            "User-Agent: RustTwitch/0.6\r\n",
+            "User-Agent: RustTwitch/0.9\r\n",
             "\r\n"
         );
         stream.write_all(req.as_bytes())?;
@@ -321,11 +321,14 @@ impl TwitchWsClient {
         Ok(())
     }
 
-    /// Reads the next WebSocket text message (may contain multiple CRLF-delimited IRC lines).
+    /// Reads the next WebSocket text message (reassembling fragmented RFC 6455 frames).
     pub fn read_text(&mut self) -> std::io::Result<Option<String>> {
+        let mut assembled: Vec<u8> = Vec::new();
+        let mut in_text_msg = false;
         loop {
             let mut hdr = [0u8; 2];
             self.read_exact_blocking(&mut hdr)?;
+            let fin = (hdr[0] & 0x80) != 0;
             let opcode = hdr[0] & 0x0F;
             let masked = (hdr[1] & 0x80) != 0;
             let mut len = (hdr[1] & 0x7F) as u64;
@@ -338,7 +341,7 @@ impl TwitchWsClient {
                 self.read_exact_blocking(&mut ext)?;
                 len = u64::from_be_bytes(ext);
             }
-            if len > 2 * 1024 * 1024 {
+            if len > 2 * 1024 * 1024 || assembled.len() as u64 + len > 2 * 1024 * 1024 {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "WS frame too large"));
             }
             let mut mask = [0u8; 4];
@@ -355,7 +358,23 @@ impl TwitchWsClient {
                 }
             }
             match opcode {
-                0x1 => return Ok(Some(String::from_utf8_lossy(&payload).into_owned())),
+                0x1 => {
+                    if fin && !in_text_msg {
+                        return Ok(Some(String::from_utf8_lossy(&payload).into_owned()));
+                    }
+                    assembled.clear();
+                    assembled.extend_from_slice(&payload);
+                    in_text_msg = true;
+                    if fin {
+                        return Ok(Some(String::from_utf8_lossy(&assembled).into_owned()));
+                    }
+                }
+                0x0 if in_text_msg => {
+                    assembled.extend_from_slice(&payload);
+                    if fin {
+                        return Ok(Some(String::from_utf8_lossy(&assembled).into_owned()));
+                    }
+                }
                 0x8 => return Ok(None), // Close
                 0x9 => {
                     let _ = self.send_frame(0xA, &payload); // Pong

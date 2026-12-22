@@ -5,7 +5,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -129,23 +129,21 @@ impl ThumbnailLoader {
         let queue = Arc::new((Mutex::new(VecDeque::<String>::new()), Condvar::new()));
         let in_flight = Arc::new(Mutex::new(HashSet::<String>::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let disk_shared = Arc::new(Mutex::new(DiskLruCache::open(
+            cache_dir.join("thumbs"),
+            24 * 1024 * 1024,
+        )));
         let mut workers = Vec::with_capacity(2);
 
-        for worker_idx in 0..2 {
+        for _worker_idx in 0..2 {
             let q = Arc::clone(&queue);
             let inf = Arc::clone(&in_flight);
             let st = Arc::clone(&stop);
             let http_c = Arc::clone(&http);
             let tx_c = tx.clone();
-            let dir_c = cache_dir.clone();
+            let disk = Arc::clone(&disk_shared);
 
             workers.push(thread::spawn(move || {
-                let mut disk = if worker_idx == 0 {
-                    Some(DiskLruCache::open(dir_c.join("thumbs"), 24 * 1024 * 1024))
-                } else {
-                    None
-                };
-
                 loop {
                     let url = {
                         let (lock, cv) = &*q;
@@ -166,11 +164,7 @@ impl ThumbnailLoader {
                     };
 
                     if let Some(u) = url {
-                        let bytes = if let Some(d) = disk.as_mut() {
-                            d.get(&u)
-                        } else {
-                            None
-                        };
+                        let bytes = disk.lock().ok().and_then(|mut d| d.get(&u));
                         let raw = match bytes {
                             Some(b) => Some(b),
                             None => http_c
@@ -178,7 +172,7 @@ impl ThumbnailLoader {
                                 .ok()
                                 .filter(|r| r.status == 200)
                                 .map(|r| {
-                                    if let Some(d) = disk.as_mut() {
+                                    if let Ok(mut d) = disk.lock() {
                                         d.put(&u, &r.body);
                                     }
                                     r.body
@@ -259,6 +253,8 @@ pub struct ActivePlayback {
     paused: Arc<AtomicBool>,
     video_area: Arc<Mutex<(i32, i32, i32, i32)>>,
     area_dirty: Arc<AtomicBool>,
+    volume_pct: Arc<AtomicU8>,
+    volume_dirty: Arc<AtomicBool>,
     hls_handle: Option<JoinHandle<()>>,
     feeder_handle: Option<JoinHandle<()>>,
     irc_handle: Option<JoinHandle<()>>,
@@ -270,7 +266,9 @@ impl ActivePlayback {
         http: Arc<dyn HttpClient>,
         stream: StreamInfo,
         preferred_quality: String,
+        prefer_60fps: bool,
         initial_area: (i32, i32, i32, i32),
+        initial_volume_pct: u8,
         seventv_enabled: bool,
         low_latency: bool,
         tx: mpsc::Sender<AsyncMsg>,
@@ -279,6 +277,8 @@ impl ActivePlayback {
         let paused = Arc::new(AtomicBool::new(false));
         let video_area = Arc::new(Mutex::new(initial_area));
         let area_dirty = Arc::new(AtomicBool::new(false));
+        let volume_pct = Arc::new(AtomicU8::new(initial_volume_pct.min(100)));
+        let volume_dirty = Arc::new(AtomicBool::new(initial_volume_pct < 100));
 
         let use_starfish = StarfishSession::is_available();
         let (batch_tx, batch_rx) = mpsc::sync_channel::<SegmentBatch>(6);
@@ -294,6 +294,7 @@ impl ActivePlayback {
                 http_hls,
                 login,
                 preferred_quality,
+                prefer_60fps,
                 low_latency,
                 use_starfish,
                 stop_hls,
@@ -309,8 +310,18 @@ impl ActivePlayback {
             let paused_f = Arc::clone(&paused);
             let area_f = Arc::clone(&video_area);
             let dirty_f = Arc::clone(&area_dirty);
+            let vol_f = Arc::clone(&volume_pct);
+            let vol_dirty_f = Arc::clone(&volume_dirty);
             Some(thread::spawn(move || {
-                run_starfish_feeder_worker(stop_f, paused_f, area_f, dirty_f, batch_rx);
+                run_starfish_feeder_worker(
+                    stop_f,
+                    paused_f,
+                    area_f,
+                    dirty_f,
+                    vol_f,
+                    vol_dirty_f,
+                    batch_rx,
+                );
             }))
         } else {
             drop(batch_rx);
@@ -332,6 +343,8 @@ impl ActivePlayback {
             paused,
             video_area,
             area_dirty,
+            volume_pct,
+            volume_dirty,
             hls_handle: Some(hls_handle),
             feeder_handle,
             irc_handle: Some(irc_handle),
@@ -349,6 +362,14 @@ impl ActivePlayback {
                 *g = (x, y, w, h);
                 self.area_dirty.store(true, Ordering::Release);
             }
+        }
+    }
+
+    /// Updates per-pipeline Starfish audio volume live (0..=100%, used by Sleep Mode ceiling & fade-out).
+    pub fn set_volume(&self, volume_pct: u8) {
+        let clamped = volume_pct.min(100);
+        if self.volume_pct.swap(clamped, Ordering::AcqRel) != clamped {
+            self.volume_dirty.store(true, Ordering::Release);
         }
     }
 }
@@ -373,6 +394,7 @@ fn run_hls_prefetch_worker(
     http: Arc<dyn HttpClient>,
     login: String,
     preferred_quality: String,
+    prefer_60fps: bool,
     low_latency: bool,
     use_starfish: bool,
     stop: Arc<AtomicBool>,
@@ -409,7 +431,7 @@ fn run_hls_prefetch_worker(
         Err(_) => return,
     };
     let variants = parse_master_playlist(&master_text, &pat.master_playlist_url);
-    let selected = match select_variant(&variants, &preferred_quality) {
+    let mut selected = match select_variant(&variants, &preferred_quality, prefer_60fps) {
         Some(v) => v.clone(),
         None => {
             let _ = tx.send(AsyncMsg::PlayerStatus("Нет доступных потоков HLS".into()));
@@ -447,6 +469,7 @@ fn run_hls_prefetch_worker(
     let mut pending_reset = false;
     let mut last_seq: Option<u64> = None;
     let mut logged_first_frame = false;
+    let mut auth_err_streak = 0u32;
 
     while !stop.load(Ordering::Relaxed) {
         if paused.load(Ordering::Relaxed) {
@@ -456,10 +479,31 @@ fn run_hls_prefetch_worker(
 
         let media_resp =
             match http.execute(&HttpRequest::get(selected.url.clone()).with_timeout_ms(8_000)) {
-                Ok(r) if r.status == 200 => r,
+                Ok(r) if r.status == 200 => {
+                    auth_err_streak = 0;
+                    r
+                }
                 Ok(r) => {
                     if r.status == 403 || r.status == 410 {
+                        auth_err_streak += 1;
                         http.reset_connections();
+                        // Refresh expired Usher PlaybackAccessToken automatically during long sessions.
+                        if auth_err_streak >= 3 {
+                            auth_err_streak = 0;
+                            if let Ok(new_pat) = twitch::fetch_playback_access_token(http.as_ref(), &login) {
+                                if let Ok(mr) = http.execute(&HttpRequest::get(new_pat.master_playlist_url.clone()).with_timeout_ms(10_000)) {
+                                    if mr.status == 200 {
+                                        if let Ok(mt) = mr.text() {
+                                            let vars = parse_master_playlist(&mt, &new_pat.master_playlist_url);
+                                            if let Some(v) = select_variant(&vars, &selected.name, prefer_60fps) {
+                                                logger::log_line("INFO", "player", "Refreshed expired Usher HLS token seamlessly");
+                                                selected = v.clone();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     thread::sleep(Duration::from_millis(500));
                     continue;
@@ -477,10 +521,20 @@ fn run_hls_prefetch_worker(
         let pl = parse_media_playlist(&m3u8, &selected.url);
         if let Some(ref map_url) = pl.map_uri {
             if loaded_map_uri.as_deref() != Some(map_url.as_str()) {
-                if let Ok(resp) =
-                    http.execute(&HttpRequest::get(map_url.clone()).with_timeout_ms(8_000))
-                {
-                    if resp.status == 200 && !resp.body.is_empty() {
+                let mut map_resp = None;
+                for attempt in 0..2 {
+                    if let Ok(r) = http.execute(&HttpRequest::get(map_url.clone()).with_timeout_ms(8_000)) {
+                        if r.status == 200 && !r.body.is_empty() {
+                            map_resp = Some(r);
+                            break;
+                        }
+                    }
+                    if attempt == 0 {
+                        thread::sleep(Duration::from_millis(120));
+                    }
+                }
+                if let Some(resp) = map_resp {
+                    if true {
                         let is_transition = loaded_map_uri.is_some();
                         let ok = fmp4_demux.parse_init(&resp.body);
                         logger::log_line(
@@ -654,6 +708,8 @@ fn run_starfish_feeder_worker(
     paused: Arc<AtomicBool>,
     video_area: Arc<Mutex<(i32, i32, i32, i32)>>,
     area_dirty: Arc<AtomicBool>,
+    volume_pct: Arc<AtomicU8>,
+    volume_dirty: Arc<AtomicBool>,
     batch_rx: mpsc::Receiver<SegmentBatch>,
 ) {
     let mut starfish: Option<StarfishSession> = None;
@@ -679,12 +735,18 @@ fn run_starfish_feeder_worker(
             }
         }
 
-        // 2. Apply live AcbAPI display window updates (Chat Overlay <-> Side-by-Side / Hide)
+        // 2. Apply live AcbAPI display window & Starfish volume updates
         if area_dirty.swap(false, Ordering::AcqRel) {
             if let Some(sf) = starfish.as_mut() {
                 if let Ok(a) = video_area.lock() {
                     sf.set_display_window(a.0, a.1, a.2, a.3);
                 }
+            }
+        }
+        if volume_dirty.swap(false, Ordering::AcqRel) {
+            if let Some(sf) = starfish.as_mut() {
+                let v = volume_pct.load(Ordering::Acquire);
+                let _ = sf.set_volume(v);
             }
         }
 
@@ -754,8 +816,8 @@ fn run_starfish_feeder_worker(
                 let area = video_area
                     .lock()
                     .map(|g| *g)
-                    .unwrap_or((0, 0, 1920, 1080));
-                if let Ok(sf) = StarfishSession::open(
+                    .unwrap_or((0, 0, 1280, 720));
+                if let Ok(mut sf) = StarfishSession::open(
                     "org.rusttwitch.app",
                     w,
                     h,
@@ -764,6 +826,10 @@ fn run_starfish_feeder_worker(
                     ch,
                     area,
                 ) {
+                    let v = volume_pct.load(Ordering::Acquire);
+                    if v < 100 {
+                        let _ = sf.set_volume(v);
+                    }
                     starfish = Some(sf);
                     last_play_retry = Instant::now();
                 }
@@ -907,80 +973,101 @@ fn run_live_irc_worker(
         None
     };
 
-    let mut ws = match TwitchWsClient::connect(
-        Duration::from_secs(6),
-        Some(Duration::from_millis(300)),
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            logger::log_line("WARN", "irc", &format!("IRC WSS connect failed: {e}"));
-            if let Some(h) = seventv_bg {
-                let _ = h.join();
-            }
-            return;
-        }
-    };
-
-    for line in anon_handshake_lines(&channel_login) {
-        if ws.send_text(line.trim_end_matches(['\r', '\n'])).is_err() {
-            if let Some(h) = seventv_bg {
-                let _ = h.join();
-            }
-            return;
-        }
-    }
-    let _ = tx.send(AsyncMsg::ChatConnected);
-    logger::log_line("INFO", "irc", &format!("Connected to Twitch IRC WSS #{channel_login}"));
-
     let mut msg_count = 0usize;
+    let mut backoff_ms = 2_000u64;
     while !stop.load(Ordering::Relaxed) {
-        match ws.read_text() {
-            Ok(Some(payload)) => {
-                for raw_line in payload.split("\r\n") {
-                    if raw_line.is_empty() {
-                        continue;
-                    }
-                    match parse_irc_line(raw_line) {
-                        IrcEvent::Ping(tok) => {
-                            let _ = ws.send_text(&format!("PONG :{tok}"));
-                        }
-                        IrcEvent::Message(mut msg) => {
-                            if seventv_enabled {
-                                if let Ok(g) = seventv.read() {
-                                    msg.spans = g.apply_to_spans(&msg.spans, &msg.text);
-                                }
-                            }
-                            msg_count += 1;
-                            if msg_count == 1 {
-                                logger::log_line(
-                                    "INFO",
-                                    "irc",
-                                    &format!("First live chat msg from {}: {}", msg.author, msg.text),
-                                );
-                            }
-                            let _ = tx.send(AsyncMsg::ChatMessage(msg));
-                        }
-                        IrcEvent::Connected => {
-                            let _ = tx.send(AsyncMsg::ChatConnected);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Ok(None) => {
-                logger::log_line("INFO", "irc", "IRC WSS closed");
-                break;
-            }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                continue;
+        let mut ws = match TwitchWsClient::connect(
+            Duration::from_secs(6),
+            Some(Duration::from_millis(300)),
+        ) {
+            Ok(s) => {
+                backoff_ms = 2_000;
+                s
             }
             Err(e) => {
-                logger::log_line("WARN", "irc", &format!("IRC WSS error: {e}"));
+                logger::log_line("WARN", "irc", &format!("IRC WSS connect failed: {e}"));
+                for _ in 0..(backoff_ms / 250) {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
+                backoff_ms = (backoff_ms * 2).min(8_000);
+                continue;
+            }
+        };
+
+        let mut handshake_ok = true;
+        for line in anon_handshake_lines(&channel_login) {
+            if ws.send_text(line.trim_end_matches(['\r', '\n'])).is_err() {
+                handshake_ok = false;
                 break;
             }
+        }
+        if !handshake_ok {
+            continue;
+        }
+        let _ = tx.send(AsyncMsg::ChatConnected);
+        logger::log_line("INFO", "irc", &format!("Connected to Twitch IRC WSS #{channel_login}"));
+
+        while !stop.load(Ordering::Relaxed) {
+            match ws.read_text() {
+                Ok(Some(payload)) => {
+                    for raw_line in payload.split("\r\n") {
+                        if raw_line.is_empty() {
+                            continue;
+                        }
+                        match parse_irc_line(raw_line) {
+                            IrcEvent::Ping(tok) => {
+                                let _ = ws.send_text(&format!("PONG :{tok}"));
+                            }
+                            IrcEvent::Message(mut msg) => {
+                                if seventv_enabled {
+                                    if let Ok(g) = seventv.read() {
+                                        msg.spans = g.apply_to_spans(&msg.spans, &msg.text);
+                                    }
+                                }
+                                msg_count += 1;
+                                if msg_count == 1 {
+                                    logger::log_line(
+                                        "INFO",
+                                        "irc",
+                                        &format!("First live chat msg from {}: {}", msg.author, msg.text),
+                                    );
+                                }
+                                let _ = tx.send(AsyncMsg::ChatMessage(msg));
+                            }
+                            IrcEvent::Connected => {
+                                let _ = tx.send(AsyncMsg::ChatConnected);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(None) => {
+                    logger::log_line("INFO", "irc", "IRC WSS closed — reconnecting");
+                    break;
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    logger::log_line("WARN", "irc", &format!("IRC WSS error: {e} — reconnecting"));
+                    break;
+                }
+            }
+        }
+        if !stop.load(Ordering::Relaxed) {
+            for _ in 0..(backoff_ms / 250) {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+            backoff_ms = (backoff_ms * 2).min(8_000);
         }
     }
 

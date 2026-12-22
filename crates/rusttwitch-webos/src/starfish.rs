@@ -77,6 +77,7 @@ type FeedLegacyFn = unsafe extern "C" fn(*mut LegacyStdString, *mut c_void, *con
 type DtorModernStrFn = unsafe extern "C" fn(*mut ModernStdString);
 type DtorLegacyStrFn = unsafe extern "C" fn(*mut LegacyStdString);
 type SimpleBoolFn = unsafe extern "C" fn(*mut c_void) -> bool;
+type SetVolumeFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> bool;
 
 type AcbCreateFn = unsafe extern "C" fn() -> c_long;
 type AcbInitFn = unsafe extern "C" fn(c_long, c_int, *const c_char, AcbCallback) -> bool;
@@ -105,6 +106,7 @@ struct StarfishFfi {
     play: SimpleBoolFn,
     pause: SimpleBoolFn,
     unload: SimpleBoolFn,
+    set_volume: Option<SetVolumeFn>,
 }
 
 #[derive(Clone, Copy)]
@@ -295,6 +297,7 @@ fn load_starfish_ffi() -> Option<StarfishFfi> {
             play: find_sym(handle, "_ZN17StarfishMediaAPIs4PlayEv")?,
             pause: find_sym(handle, "_ZN17StarfishMediaAPIs5PauseEv")?,
             unload: find_sym(handle, "_ZN17StarfishMediaAPIs6UnloadEv")?,
+            set_volume: find_sym(handle, "_ZN17StarfishMediaAPIs9setVolumeEPKc"),
         })
     }
 }
@@ -337,6 +340,31 @@ pub fn build_starfish_load_json(
     format!(
         r#"{{"args":[{{"mediaTransportType":"BUFFERSTREAM","option":{{"appId":"{app_id}","queryPosition":false,"seekMode":"keep-rate","transmission":{{"trickType":"client-side"}},"externalStreamingInfo":{{"contents":{{"format":"RAW","provider":"Chrome","codec":{{"video":"H264","audio":"AAC"}},"esInfo":{{"pauseAtDecodeTime":false,"seperatedPTS":true,"ptsToDecode":0,"videoWidth":{w},"videoHeight":{h},"videoFpsValue":{fps_val:.2},"videoFpsScale":1.0}},"aacInfo":{{"channels":{ch},"format":"adts","frequency":{freq_khz:.1},"profile":2.0}}}},"restartStreaming":false,"totalStreamSize":256.0,"bufferingCtrInfo":{{"preBufferByte":0,"bufferMinLevel":0,"bufferMaxLevel":0,"qBufferLevelAudio":0,"qBufferLevelVideo":0,"srcBufferLevelAudio":{{"minimum":1024,"maximum":1048576}},"srcBufferLevelVideo":{{"minimum":1024,"maximum":8388608}}}}}},"adaptiveStreaming":{{"audioOnly":false,"maxWidth":{w},"maxHeight":{h},"maxFrameRate":{fps_val:.0}}}}}}}]}}"#
     )
+}
+
+/// Clamps and aligns an ACB display window rectangle to even pixels inside the 1280x720
+/// LG webOS 3.5 video plane. Passing coordinates outside 1280x720 with `fullScreen=false`
+/// causes webOS 3.5 VOM to blank the video plane while audio keeps playing.
+fn normalize_acb_rect(x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32, bool) {
+    if x <= 0 && y <= 0 && w >= 1280 && h >= 720 {
+        return (0, 0, 1280, 720, true);
+    }
+    let mut x0 = x.clamp(0, 1276) & !1;
+    let mut y0 = y.clamp(0, 716) & !1;
+    let mut x1 = (x + w).clamp(x0 + 320, 1280);
+    let mut y1 = (y + h).clamp(y0 + 180, 720);
+    if (x1 & 1) != 0 {
+        x1 = (x1 - 1).max(x0 + 2);
+    }
+    if (y1 & 1) != 0 {
+        y1 = (y1 - 1).max(y0 + 2);
+    }
+    if x0 == 0 && y0 == 0 && x1 >= 1280 && y1 >= 720 {
+        return (0, 0, 1280, 720, true);
+    }
+    x0 = x0.min(1278);
+    y0 = y0.min(718);
+    (x0, y0, (x1 - x0).max(320), (y1 - y0).max(180), false)
 }
 
 /// Active LG webOS 3.5 Starfish hardware decoding session.
@@ -422,15 +450,13 @@ impl StarfishSession {
                             }
                         }
                         let mut task: c_long = 0;
-                        let (ax, ay, aw, ah) = area;
-                        let fs = ax == 0 && ay == 0 && aw >= 1920 && ah >= 1080;
                         let _ = (a.set_display_window)(
                             acb_id,
-                            ax as c_long,
-                            ay as c_long,
-                            aw.max(320) as c_long,
-                            ah.max(180) as c_long,
-                            fs,
+                            0,
+                            0,
+                            1280,
+                            720,
+                            true,
                             &mut task,
                         );
                     } else {
@@ -527,16 +553,16 @@ impl StarfishSession {
                 }
                 let mut task: c_long = 0;
                 let _ = (a.set_state)(self.acb_id, ACB_APP_FOREGROUND, ACB_PLAY_PLAYING, &mut task);
-                // Re-assert configured display plane (fullscreen or Side-by-Side) after PLAYING.
+                // Apply configured display plane (fullscreen or Side-by-Side in 1280x720 space) after PLAYING.
                 let mut dtask: c_long = 0;
-                let (ax, ay, aw, ah) = self.area;
-                let fs = ax == 0 && ay == 0 && aw >= 1920 && ah >= 1080;
+                let (ax, ay, aw, ah, fs) =
+                    normalize_acb_rect(self.area.0, self.area.1, self.area.2, self.area.3);
                 let _ = (a.set_display_window)(
                     self.acb_id,
                     ax as c_long,
                     ay as c_long,
-                    aw.max(320) as c_long,
-                    ah.max(180) as c_long,
+                    aw as c_long,
+                    ah as c_long,
                     fs,
                     &mut dtask,
                 );
@@ -546,23 +572,41 @@ impl StarfishSession {
 
     pub fn set_display_window(&mut self, x: i32, y: i32, w: i32, h: i32) {
         self.area = (x, y, w, h);
+        if !self.acb_playing_sent {
+            return;
+        }
         if let Some(a) = self.acb {
             if self.acb_id >= 0 {
-                let fs = x == 0 && y == 0 && w >= 1920 && h >= 1080;
+                let (ax, ay, aw, ah, fs) = normalize_acb_rect(x, y, w, h);
                 let mut task: c_long = 0;
                 unsafe {
                     let _ = (a.set_display_window)(
                         self.acb_id,
-                        x as c_long,
-                        y as c_long,
-                        w.max(320) as c_long,
-                        h.max(180) as c_long,
+                        ax as c_long,
+                        ay as c_long,
+                        aw as c_long,
+                        ah as c_long,
                         fs,
                         &mut task,
                     );
                 }
             }
         }
+    }
+
+    /// Sets per-pipeline audio volume (0..=100) via `StarfishMediaAPIs::setVolume`.
+    /// Returns `true` if the symbol is present on this firmware and was invoked.
+    pub fn set_volume(&mut self, volume_pct: u8) -> bool {
+        let Some(f) = self.sf.set_volume else {
+            return false;
+        };
+        let v = volume_pct.min(100);
+        let payload = format!(r#"{{"volume":{v}}}"#);
+        let Ok(c) = CString::new(payload) else {
+            return false;
+        };
+        let obj = self.storage.as_mut() as *mut StarfishStorage as *mut c_void;
+        unsafe { f(obj, c.as_ptr()) }
     }
 
     /// Feeds one elementary-stream packet (`esData`: 1 = video, 2 = audio).
@@ -709,6 +753,60 @@ impl Drop for StarfishSession {
     }
 }
 
+
+/// Best-effort LG webOS Luna Service call via `/usr/bin/luna-send` (no-op on desktop Linux).
+fn run_luna(uri: &str, payload: &str) -> Option<String> {
+    if !std::path::Path::new("/usr/bin/luna-send").exists() {
+        return None;
+    }
+    let out = std::process::Command::new("/usr/bin/luna-send")
+        .args(["-n", "1", uri, payload])
+        .output()
+        .ok()?;
+    String::from_utf8(out.stdout).ok()
+}
+
+/// Enforces a hard TV speaker/headphone volume ceiling on LG webOS via `com.webos.audio`.
+pub fn webos_enforce_volume_cap(cap_pct: u8) {
+    let cap = cap_pct.min(100) as i32;
+    let Some(reply) = run_luna("luna://com.webos.audio/getVolume", "{}") else {
+        return;
+    };
+    if let Some(pos) = reply.find("\"volume\"") {
+        let rest = &reply[pos + 8..];
+        let digits: String = rest
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(cur) = digits.parse::<i32>() {
+            if cur > cap {
+                let _ = run_luna(
+                    "luna://com.webos.audio/setVolume",
+                    &format!(r#"{{"volume":{cap}}}"#),
+                );
+            }
+        }
+    }
+}
+
+/// Best-effort LG webOS hardware picture saturation toggle (`color: 0` for B&W, `50` for normal).
+pub fn webos_apply_picture_grayscale(grayscale: bool) {
+    let color = if grayscale { 0 } else { 50 };
+    let _ = run_luna(
+        "luna://com.webos.settingsservice/setSystemSettings",
+        &format!(r#"{{"category":"picture","settings":{{"color":"{color}"}}}}"#),
+    );
+}
+
+/// Best-effort LG webOS TV screen-off on sleep timer expiry.
+pub fn webos_turn_off_screen() {
+    let _ = run_luna(
+        "luna://com.webos.service.tvpower/power/turnOffScreen",
+        r#"{"standbyMode":"active"}"#,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,5 +818,18 @@ mod tests {
         assert!(j.contains(r#""seperatedPTS":true"#));
         assert!(j.contains(r#""format":"adts""#));
         assert!(j.contains(r#""frequency":48.0"#));
+    }
+
+    #[test]
+    fn normalizes_acb_display_window_to_even_720p_bounds() {
+        assert_eq!(normalize_acb_rect(0, 0, 1280, 720), (0, 0, 1280, 720, true));
+        assert_eq!(normalize_acb_rect(0, 94, 944, 532), (0, 94, 944, 532, false));
+        let (x, y, w, h, fs) = normalize_acb_rect(1, 95, 945, 531);
+        assert!(!fs);
+        assert_eq!(x % 2, 0);
+        assert_eq!(y % 2, 0);
+        assert_eq!(w % 2, 0);
+        assert_eq!(h % 2, 0);
+        assert!(x + w <= 1280 && y + h <= 720);
     }
 }

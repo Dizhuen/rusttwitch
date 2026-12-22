@@ -1,20 +1,24 @@
-# RustTwitch — Session Handoff
+# RustTwitch — Handoff State (`v0.9.0`)
 
-## Current Status
-- **Baseline:** Upgraded from `v0.7.0` (commit `6c9c59e`, CI `51175962542`) to deliver 3 major upgrades: (1) mathematical elimination of remaining LG webOS 3.5 Starfish micro-stutter, (2) zero-setup Twitch TV OAuth Device Code Flow (`twitch.tv/activate` + scannable QR code) + live Following tab, and (3) Spotifast-grade UI overhaul with true SDF rounded corners, circles, soft drop shadows, purple focus glow halos, Featured Live Hero Banner, circular channel avatars, and pill toggles.
-- **Verification:** `cargo clippy --workspace --all-targets -- -D warnings` = 0 warnings; `cargo test --workspace` = 26/26 passed (including ISO 18004 QR encoder unit test); `--self-test` = PASSED; `--render-screens` = 6/6 clean; live Xvfb + Mesa GLES 2.0 `--visual-test` visually verified with Featured Live Hero Banner, 4-column rounded cards with real circular channel avatars, live 1080p60 Side-by-Side stream + live chat, rounded pill OSD, In-Player Settings Drawer, Following TV QR Sign-In Hero, and pill-toggle Main Settings.
+## Current Verified State
+- **Target:** LG webOS 3.5 (`armv7-unknown-linux-gnueabi`, glibc 2.15, zero external crates / zero `ring`, `webosbrew/native-toolchain` `webos-d7ed7ee.6`).
+- **App ID:** `org.rusttwitch.app` (`packaging/webos/appinfo.json`, `"resolution": "1280x720"`).
+- **Tests:** 27/27 workspace unit tests pass (`cargo test --workspace`), zero warnings (`cargo clippy --workspace --all-targets -- -D warnings`), `--self-test`, `--render-screens` (6 screens), and live Xvfb + Mesa GLES 2.0 `--visual-test` (3 live screenshots visually verified via `view_file`).
 
-## Upgrades Implemented
-1. **Zero-Stutter LG webOS 3.5 Starfish Playback (`rusttwitch-webos/src/starfish.rs`, `rusttwitch-player/src/{hls.rs,fmp4.rs}`, `rusttwitch-core/src/config.rs`, `rusttwitch-app/src/{handlers.rs,main.rs}`):**
-   - **Chronological A/V Interleaving + `feed_limit` (`handlers.rs`, `starfish.rs`):** Exposed `last_frame_ns()` (`SF_EVENT_FRAME_READY`) and `dropped_frames()` (`SF_EVENT_DROPPED_FRAME = 0x30`). Replaced unbounded audio-first burst draining with chronological PTS-interleaved feeding capped at `clock_ns + 3.0s` (4.0s startup) and 64 packets/tick, eliminating multi-second A/V skew and Starfish ES buffer oscillation.
-   - **Zero-Alloc `feed_packet` (`starfish.rs`):** Reused `feed_buf: Vec<u8>` and inspected `CStr::to_bytes()` directly (eliminates ~300–400 heap allocs/s on Cortex-A9).
-   - **Idle-Skip GLES2 Rendering (`main.rs`):** Added `ui_dirty` tracking so idle frames during hardware video playback skip redundant fullscreen `gl.render` + `eglSwapBuffers` (saving ~500 MB/s Mali-400 memory bandwidth), and capped emote texture uploads to `1`/frame during playback.
-   - **fMP4/HLS Hardening (`fmp4.rs`, `hls.rs`, `handlers.rs`, `config.rs`):** Cross-track `min_dts` anchor on first `moof`, `has_pps` check on IDR, 60 fps discontinuity step, chronological sort of demuxed samples, `p60` FPS inference when `FRAME-RATE` is omitted, 2-attempt HTTP segment retry before advancing `last_seq`, monotonic PTS rebase on discontinuity without tearing down Starfish unless `#EXT-X-MAP` changes, and smooth default `low_latency: false` (`edge_keep = 4`).
-2. **Zero-Setup Twitch TV OAuth Device Code Flow & Live Following Tab (`rusttwitch-core/src/{twitch.rs,config.rs,i18n.rs}`, `rusttwitch-ui/src/{qr.rs,lib.rs}`, `rusttwitch-app/src/{handlers.rs,main.rs}`):**
-   - Verified official Twitch Android TV client (`ue6666qo983tsx6so1t0vnawi233wa`) on `POST https://id.twitch.tv/oauth2/device` (`scopes="user:read:follows chat:read"`) returning live `device_code`, `user_code`, and `https://www.twitch.tv/activate`.
-   - Added `poll_device_code_token`, `validate_oauth_token`, `refresh_oauth_token`, and upgraded `fetch_followed_streams` to query live Twitch GQL `currentUser.followedLiveUsers(first: 30)` (with Helix fallback).
-   - Built pure-Rust ISO 18004 QR Code encoder (`rusttwitch-ui/src/qr.rs`) and background `spawn_device_auth_worker` polling loop; opening **Following** while signed out automatically generates a live QR code + spaced 8-character code and switches to the live followed stream grid immediately upon approval.
-   - Wired Settings **Аккаунт Twitch** row for one-click sign-in / sign-out.
-3. **Spotifast-Grade Premium TV UI (`rusttwitch-webos/src/lib.rs`, `rusttwitch-ui/src/{lib.rs,software.rs}`):**
-   - **GLES2 Shader Upgrade:** Added `FS_SDF` (true antialiased `sd_rounded_box` rounded rects, smooth circles, crisp borders, quadratic soft drop shadows & purple focus glow halos, `interleaved_gradient_noise` dithering) and `FS_ROUNDED_TEX` (antialiased rounded 16:9 thumbnails & circular avatars) in a single 48-byte `BatchVert` VBO upload per frame.
-   - **Visual Language & Screens:** Cool-slate elevation stack (`#0B0C10` → `#111216` → `#15171D` → `#1B1E26` → `#262A35`) with glass hairlines, ambient top wash, **Featured Live Hero Banner** on Home (`grid_idx == 0`) with horizontal scrim fade & CTA pill, **circular channel avatars** on every stream card, sidebar rail with bottom **User Profile Badge** & clean bottom edge (removed clunky permanent footer bar), Spotifast-style **TV Sign-In Hero Card** with scannable QR on Following, **pill toggles** in Settings, frosted **pill OSD buttons** in Player, and floating top-center pill toasts.
+## Key Changes in `v0.9.0`
+1. **Side-by-Side Chat Black Screen Fix (LG webOS 3.5 `AcbAPI`):**
+   - `compute_video_area` now outputs exact 1280×720 even-pixel coordinates `(0, 94, 944, 532)` for Side-by-Side beside the 336px chat panel and `(0, 0, 1280, 720)` for fullscreen (matching `appinfo.json` `"resolution": "1280x720"`).
+   - `StarfishSession` clamps & even-aligns all `AcbAPI_setDisplayWindow` coordinates via `normalize_acb_rect`, binds fullscreen on `open()`, and applies non-fullscreen `area` once `ACB_PLAY_PLAYING` is reached and on live window updates.
+2. **Sleep Mode («Режим сна»):**
+   - Adjustable screen dimming `0%..=100%` (up to full pitch-black blackout; OSD and Settings Drawer stay legible above the dimmer).
+   - Volume ceiling (`10%..=100%`) enforced at two layers: per-pipeline `StarfishMediaAPIs::setVolume` + periodic non-blocking `luna-send` cap on `com.webos.audio`.
+   - Color filters (`None`, `Warm`, `RedShift`, `Grayscale`, `WarmGrayscale`) implemented in all 5 GLES 2.0 fragment shaders (`u_color_mode`) plus TV tint overlay and optional webOS hardware saturation toggle (always restored on exit).
+   - Sleep timer (`Off / 15 / 30 / 45 / 60 / 90 / 120 min`) with smooth 60-second audio fade-out, automatic stream stop, and `turnOffScreen` via `com.webos.service.tvpower`.
+   - Quick toggle button (`Сон`) in Player OSD + full controls in both In-Player Settings Drawer (13 rows) and Main Settings Screen (17 rows).
+3. **Pixel-Art `^^` Icon Redesign (`scripts/gen_webos_icons.py`):**
+   - Higher-resolution 26×26 pixel-art Twitch speech-bubble mascot with cute `^^` happy eyes and soft blush cheeks; generates `icon.png` (80×80), `largeIcon.png` (130×130), and `splash.png` (1280×720) during webOS `.ipk` packaging.
+4. **Full Codebase Audit Fixes:**
+   - RFC 6455 fragmented WebSocket frame reassembly (`fin == 0` / continuation `opcode 0x0`) + automatic IRC reconnect (`2s -> 4s -> 8s` backoff).
+   - Automatic Usher PAT + master playlist refresh after 3 consecutive `403`/`410` errors (prevents overnight Sleep Mode stream freeze) + 2-attempt retry on CMAF `#EXT-X-MAP`.
+   - Shared `Arc<Mutex<DiskLruCache>>` across both thumbnail workers.
+   - Wired `prefer_60fps` into HLS variant selector; fixed quality carryover bug when switching channels; eliminated per-frame `String` allocations in `Gles2Renderer`; auto-dismissing status toasts.

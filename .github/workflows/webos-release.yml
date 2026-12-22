@@ -113,38 +113,7 @@ jobs:
           for lib in libcurl.so.4 libssl.so.1.1 libcrypto.so.1.1; do
             if [[ -f "$SYSROOT/usr/lib/$lib" ]]; then cp -L "$SYSROOT/usr/lib/$lib" "$STAGE/lib/$lib"; fi
           done
-          python3 - "$STAGE" << 'PYICON'
-          import os, struct, sys, zlib
-          d = sys.argv[1]
-          def write_png(path, w, h, rgb_fn):
-              raw = bytearray()
-              for y in range(h):
-                  raw.append(0)
-                  for x in range(w):
-                      r, g, b = rgb_fn(x, y, w, h)
-                      raw.extend((r, g, b, 255))
-              def chunk(tag, data):
-                  return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-              ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
-              png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b"")
-              with open(path, "wb") as f:
-                  f.write(png)
-          def twitch_pixel(x, y, w, h, bg):
-              s = min(w, h) * 0.34
-              nx = (x - w * 0.5) / s
-              ny = (y - h * 0.5) / s
-              # Twitch purple speech-bubble glyph
-              in_bubble = (-0.75 <= nx <= 0.75) and (-0.75 <= ny <= 0.65)
-              in_tail = (-0.42 <= nx <= -0.10) and (0.65 <= ny <= 0.90)
-              in_eye1 = (-0.12 <= nx <= 0.08) and (-0.36 <= ny <= 0.10)
-              in_eye2 = (0.24 <= nx <= 0.44) and (-0.36 <= ny <= 0.10)
-              if (in_bubble or in_tail) and not (in_eye1 or in_eye2):
-                  return (255, 255, 255)
-              return bg
-          write_png(os.path.join(d, "icon.png"), 80, 80, lambda x, y, w, h: twitch_pixel(x, y, w, h, (145, 70, 255)))
-          write_png(os.path.join(d, "largeIcon.png"), 130, 130, lambda x, y, w, h: twitch_pixel(x, y, w, h, (145, 70, 255)))
-          write_png(os.path.join(d, "splash.png"), 1280, 720, lambda x, y, w, h: twitch_pixel(x, y, w, h, (14, 14, 16)))
-          PYICON
+          python3 scripts/gen_webos_icons.py "$STAGE"
           ares-package "$STAGE" -o "$PWD/dist"
           ls -lh "$PWD/dist"/*.ipk
       - name: Verify ARMv7 ELF binary ABI (zero ring, soft-float, RPATH $ORIGIN/lib)

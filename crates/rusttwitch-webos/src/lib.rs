@@ -501,6 +501,8 @@ pub struct Gles2Renderer {
     rgba_prog: c_uint,
     sdf_prog: c_uint,
     rounded_tex_prog: c_uint,
+    u_color_locs: [c_int; 5],
+    color_mode: i32,
     vbos: [c_uint; 2],
     vbo_idx: usize,
     font_tex: c_uint,
@@ -540,13 +542,21 @@ precision highp float;
 #else
 precision mediump float;
 #endif
+uniform int u_color_mode;
+vec3 sleep_fx(vec3 c) {
+    if (u_color_mode == 1) return vec3(c.r, c.g * 0.84, c.b * 0.58);
+    if (u_color_mode == 2) return vec3(c.r * 0.96, c.g * 0.42, c.b * 0.22);
+    if (u_color_mode == 3) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y); }
+    if (u_color_mode == 4) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y, y * 0.87, y * 0.68); }
+    return c;
+}
 varying vec4 v_col;
 float ign(vec2 n) {
     return fract(52.9829189 * fract(0.06711056 * n.x + 0.00583715 * n.y));
 }
 void main() {
     float n = (ign(gl_FragCoord.xy) - 0.5) * 0.95 / 255.0;
-    gl_FragColor = vec4(v_col.rgb + vec3(n), v_col.a);
+    gl_FragColor = vec4(sleep_fx(v_col.rgb + vec3(n)), v_col.a);
 }
 ";
 
@@ -556,6 +566,14 @@ precision highp float;
 #else
 precision mediump float;
 #endif
+uniform int u_color_mode;
+vec3 sleep_fx(vec3 c) {
+    if (u_color_mode == 1) return vec3(c.r, c.g * 0.84, c.b * 0.58);
+    if (u_color_mode == 2) return vec3(c.r * 0.96, c.g * 0.42, c.b * 0.22);
+    if (u_color_mode == 3) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y); }
+    if (u_color_mode == 4) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y, y * 0.87, y * 0.68); }
+    return c;
+}
 varying vec4 v_col;
 varying vec4 v_stroke;
 varying vec4 v_params;
@@ -575,7 +593,7 @@ void main() {
     if (sw < 0.0) {
         float blur = -sw;
         float a = 1.0 - smoothstep(-1.0, blur, d);
-        gl_FragColor = vec4(v_col.rgb, v_col.a * a * a);
+        gl_FragColor = vec4(sleep_fx(v_col.rgb), v_col.a * a * a);
     } else {
         float fill_a = 1.0 - smoothstep(-0.75, 0.75, d);
         vec4 col = vec4(v_col.rgb, v_col.a * fill_a);
@@ -584,7 +602,7 @@ void main() {
             col = mix(col, vec4(v_stroke.rgb, v_stroke.a * fill_a), ring * v_stroke.a);
         }
         float n = (ign(gl_FragCoord.xy) - 0.5) * 0.95 / 255.0;
-        col.rgb += vec3(n);
+        col.rgb = sleep_fx(col.rgb + vec3(n));
         gl_FragColor = col;
     }
 }
@@ -597,6 +615,14 @@ precision highp float;
 precision mediump float;
 #endif
 uniform sampler2D u_tex;
+uniform int u_color_mode;
+vec3 sleep_fx(vec3 c) {
+    if (u_color_mode == 1) return vec3(c.r, c.g * 0.84, c.b * 0.58);
+    if (u_color_mode == 2) return vec3(c.r * 0.96, c.g * 0.42, c.b * 0.22);
+    if (u_color_mode == 3) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y); }
+    if (u_color_mode == 4) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y, y * 0.87, y * 0.68); }
+    return c;
+}
 varying vec2 v_uv;
 varying vec4 v_col;
 varying vec4 v_params;
@@ -611,7 +637,7 @@ void main() {
     float d = sd_rbox(v_local, b, r);
     float mask = 1.0 - smoothstep(-0.75, 0.75, d);
     vec4 tex = texture2D(u_tex, v_uv) * v_col;
-    gl_FragColor = vec4(tex.rgb, tex.a * mask);
+    gl_FragColor = vec4(sleep_fx(tex.rgb), tex.a * mask);
 }
 ";
 
@@ -622,21 +648,38 @@ precision highp float;
 precision mediump float;
 #endif
 uniform sampler2D u_tex;
+uniform int u_color_mode;
+vec3 sleep_fx(vec3 c) {
+    if (u_color_mode == 1) return vec3(c.r, c.g * 0.84, c.b * 0.58);
+    if (u_color_mode == 2) return vec3(c.r * 0.96, c.g * 0.42, c.b * 0.22);
+    if (u_color_mode == 3) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y); }
+    if (u_color_mode == 4) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y, y * 0.87, y * 0.68); }
+    return c;
+}
 varying vec2 v_uv;
 varying vec4 v_col;
 void main() {
     float a = texture2D(u_tex, v_uv).a;
-    gl_FragColor = vec4(v_col.rgb, v_col.a * a);
+    gl_FragColor = vec4(sleep_fx(v_col.rgb), v_col.a * a);
 }
 ";
 
 const FS_RGBA: &str = "\
 precision mediump float;
 uniform sampler2D u_tex;
+uniform int u_color_mode;
+vec3 sleep_fx(vec3 c) {
+    if (u_color_mode == 1) return vec3(c.r, c.g * 0.84, c.b * 0.58);
+    if (u_color_mode == 2) return vec3(c.r * 0.96, c.g * 0.42, c.b * 0.22);
+    if (u_color_mode == 3) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y); }
+    if (u_color_mode == 4) { float y = dot(c, vec3(0.299, 0.587, 0.114)); return vec3(y, y * 0.87, y * 0.68); }
+    return c;
+}
 varying vec2 v_uv;
 varying vec4 v_col;
 void main() {
-    gl_FragColor = texture2D(u_tex, v_uv) * v_col;
+    vec4 tex = texture2D(u_tex, v_uv) * v_col;
+    gl_FragColor = vec4(sleep_fx(tex.rgb), tex.a);
 }
 ";
 
@@ -696,6 +739,19 @@ impl Gles2Renderer {
         let rgba_prog = compile_program(&gl, VS_SRC, FS_RGBA);
         let sdf_prog = compile_program(&gl, VS_SRC, FS_SDF);
         let rounded_tex_prog = compile_program(&gl, VS_SRC, FS_ROUNDED_TEX);
+        let u_cm_name = CString::new("u_color_mode").unwrap();
+        let progs = [solid_prog, alpha_prog, rgba_prog, sdf_prog, rounded_tex_prog];
+        let mut u_color_locs = [-1i32; 5];
+        unsafe {
+            for (i, &p) in progs.iter().enumerate() {
+                let loc = (gl.get_uniform_loc)(p, u_cm_name.as_ptr());
+                u_color_locs[i] = loc;
+                if loc >= 0 {
+                    (gl.use_program)(p);
+                    (gl.uniform_1i)(loc, 0);
+                }
+            }
+        }
 
         let mut vbos = [0u32; 2];
         unsafe {
@@ -719,6 +775,8 @@ impl Gles2Renderer {
             rgba_prog,
             sdf_prog,
             rounded_tex_prog,
+            u_color_locs,
+            color_mode: 0,
             vbos,
             vbo_idx: 0,
             font_tex,
@@ -732,7 +790,30 @@ impl Gles2Renderer {
     }
 
     pub fn has_texture(&self, key: &str) -> bool {
-        self.thumbs.contains_key(&key.to_string())
+        self.thumbs.contains_key(key)
+    }
+
+    pub fn set_color_mode(&mut self, mode: i32) {
+        if self.color_mode == mode {
+            return;
+        }
+        self.color_mode = mode;
+        let progs = [
+            self.solid_prog,
+            self.alpha_prog,
+            self.rgba_prog,
+            self.sdf_prog,
+            self.rounded_tex_prog,
+        ];
+        unsafe {
+            for (i, &p) in progs.iter().enumerate() {
+                let loc = self.u_color_locs[i];
+                if loc >= 0 {
+                    (self.gl.use_program)(p);
+                    (self.gl.uniform_1i)(loc, mode);
+                }
+            }
+        }
     }
 
     pub fn upload_thumbnail(&mut self, key: String, img: &RgbaImage) {
@@ -881,7 +962,7 @@ impl Gles2Renderer {
                     let tex = if key == "__video_frame__" {
                         self.video_tex
                     } else {
-                        self.thumbs.get(&key.clone()).copied().unwrap_or(0)
+                        self.thumbs.get(key.as_str()).copied().unwrap_or(0)
                     };
                     if tex != 0 {
                         if *radius > 0.5 {

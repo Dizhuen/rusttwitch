@@ -119,7 +119,11 @@ pub fn parse_master_playlist(m3u8: &str, base_url: &str) -> Vec<HlsVariant> {
 
 /// Selects the best variant matching `preferred` (e.g. `"auto"`, `"720p60"`, `"1080p60"`).
 /// On LG webOS 3.5, prefers H.264 (`avc1`) variants and caps `"auto"` at <= 1080p60.
-pub fn select_variant<'a>(variants: &'a [HlsVariant], preferred: &str) -> Option<&'a HlsVariant> {
+pub fn select_variant<'a>(
+    variants: &'a [HlsVariant],
+    preferred: &str,
+    prefer_60fps: bool,
+) -> Option<&'a HlsVariant> {
     if variants.is_empty() {
         return None;
     }
@@ -129,6 +133,18 @@ pub fn select_variant<'a>(variants: &'a [HlsVariant], preferred: &str) -> Option
             .iter()
             .find(|v| v.name.to_ascii_lowercase().contains(&pref))
         {
+            return Some(v);
+        }
+    }
+
+    // When 60 FPS is disabled, prefer <= 35 fps avc1 variants <= 1080p first.
+    if !prefer_60fps {
+        if let Some(v) = variants.iter().find(|v| {
+            !v.is_audio_only
+                && v.height <= 1080
+                && v.fps <= 35.0
+                && (v.codecs.is_empty() || v.codecs.contains("avc1"))
+        }) {
             return Some(v);
         }
     }
@@ -276,8 +292,8 @@ https://video-weaver.example/audio.m3u8
         assert_eq!(vars.len(), 3);
         assert_eq!(vars[0].height, 1080);
         assert!(vars[2].is_audio_only);
-        assert_eq!(select_variant(&vars, "auto").unwrap().height, 1080);
-        assert_eq!(select_variant(&vars, "720p60").unwrap().height, 720);
+        assert_eq!(select_variant(&vars, "auto", true).unwrap().height, 1080);
+        assert_eq!(select_variant(&vars, "720p60", true).unwrap().height, 720);
     }
 
     #[test]

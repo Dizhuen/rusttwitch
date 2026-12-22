@@ -92,6 +92,20 @@ pub struct Strings {
     pub auth_guest_label: &'static str,
     pub auth_signin_hint: &'static str,
     pub following_empty_live: &'static str,
+    pub btn_sleep: &'static str,
+    pub set_sleep_mode: &'static str,
+    pub set_sleep_dim: &'static str,
+    pub set_sleep_color: &'static str,
+    pub set_sleep_vol_cap: &'static str,
+    pub set_sleep_timer: &'static str,
+    pub set_prefer_60fps: &'static str,
+    pub color_none: &'static str,
+    pub color_warm: &'static str,
+    pub color_red: &'static str,
+    pub color_gray: &'static str,
+    pub color_warm_gray: &'static str,
+    pub sleep_blackout: &'static str,
+    pub sleep_min_suffix: &'static str,
 }
 
 pub const RU: Strings = Strings {
@@ -163,6 +177,20 @@ pub const RU: Strings = Strings {
     auth_guest_label: "Гость",
     auth_signin_hint: "Войти",
     following_empty_live: "Сейчас никто из отслеживаемых каналов не в эфире",
+    btn_sleep: "Сон",
+    set_sleep_mode: "Режим сна",
+    set_sleep_dim: "Затемнение экрана",
+    set_sleep_color: "Цветовой фильтр",
+    set_sleep_vol_cap: "Потолок громкости",
+    set_sleep_timer: "Таймер сна",
+    set_prefer_60fps: "Приоритет 60 FPS",
+    color_none: "Обычный",
+    color_warm: "Тёплый",
+    color_red: "Ночной красный",
+    color_gray: "Ч/Б",
+    color_warm_gray: "Тёплый Ч/Б",
+    sleep_blackout: "100% (Чёрный)",
+    sleep_min_suffix: "мин",
 };
 
 pub const EN: Strings = Strings {
@@ -234,6 +262,20 @@ pub const EN: Strings = Strings {
     auth_guest_label: "Guest",
     auth_signin_hint: "Sign In",
     following_empty_live: "None of your followed channels are live right now",
+    btn_sleep: "Sleep",
+    set_sleep_mode: "Sleep Mode",
+    set_sleep_dim: "Screen Dimming",
+    set_sleep_color: "Color Filter",
+    set_sleep_vol_cap: "Volume Ceiling",
+    set_sleep_timer: "Sleep Timer",
+    set_prefer_60fps: "Prefer 60 FPS",
+    color_none: "Normal",
+    color_warm: "Warm",
+    color_red: "Night Red",
+    color_gray: "B&W",
+    color_warm_gray: "Warm B&W",
+    sleep_blackout: "100% (Black)",
+    sleep_min_suffix: "min",
 };
 
 pub fn strings(lang: Language) -> &'static Strings {

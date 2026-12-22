@@ -5,7 +5,7 @@ pub mod icon_atlas;
 pub mod qr;
 pub mod software;
 
-use rusttwitch_core::config::{AppConfig, ChatMode};
+use rusttwitch_core::config::{AppConfig, ChatMode, SleepColorFilter};
 use rusttwitch_core::i18n::strings;
 use rusttwitch_core::models::{
     format_viewers, CategoryInfo, ChatBadge, ChatMessage, ChatSpan, DeviceCodeInfo, StreamInfo,
@@ -483,6 +483,8 @@ pub struct UiState {
     pub search_focus_results: bool,
     pub loading_msg: Option<String>,
     pub status_toast: Option<String>,
+    pub toast_timer_secs: f32,
+    pub sleep_remaining_secs: Option<f32>,
 
     // Player & Chat
     pub active_stream: Option<StreamInfo>,
@@ -535,6 +537,8 @@ impl Default for UiState {
             search_focus_results: false,
             loading_msg: None,
             status_toast: None,
+            toast_timer_secs: 0.0,
+            sleep_remaining_secs: None,
             active_stream: None,
             player_status_text: String::new(),
             player_paused: false,
@@ -584,6 +588,11 @@ impl UiState {
         } else {
             KB_KEYS_EN
         }
+    }
+
+    pub fn show_toast(&mut self, msg: impl Into<String>) {
+        self.status_toast = Some(msg.into());
+        self.toast_timer_secs = 4.5;
     }
 
     pub fn push_chat(&mut self, msg: ChatMessage) {
@@ -757,6 +766,18 @@ pub fn build_draw_list(state: &UiState, cfg: &AppConfig, dl: &mut DrawList) {
 
     // Left navigation rail rendered on top so expanded rail overlays with soft shadow.
     render_rail(dl, rail_w, state, cfg);
+
+    // Gentle night-mode dimming & warm tint on browse/menu screens when Sleep Mode is active
+    if cfg.sleep_mode {
+        if let Some(tint) = sleep_tint_rgba(cfg.sleep_color_filter) {
+            dl.rect(0.0, 0.0, LOGICAL_W, LOGICAL_H, 0.0, tint);
+        }
+        let menu_dim = cfg.sleep_dim_pct.min(72);
+        if menu_dim > 0 {
+            let a = ((menu_dim as u16) * 255 / 100) as u8;
+            dl.rect(0.0, 0.0, LOGICAL_W, LOGICAL_H, 0.0, [0, 0, 0, a]);
+        }
+    }
 
     // Floating top-center Spotifast-style pill toast
     if let Some(toast) = &state.status_toast {
@@ -1394,6 +1415,45 @@ fn chat_mode_label(mode: ChatMode, s: &rusttwitch_core::i18n::Strings) -> &str {
     }
 }
 
+fn sleep_color_label(filter: SleepColorFilter, s: &rusttwitch_core::i18n::Strings) -> &str {
+    match filter {
+        SleepColorFilter::None => s.color_none,
+        SleepColorFilter::Warm => s.color_warm,
+        SleepColorFilter::RedShift => s.color_red,
+        SleepColorFilter::Grayscale => s.color_gray,
+        SleepColorFilter::WarmGrayscale => s.color_warm_gray,
+    }
+}
+
+fn sleep_dim_label(pct: u8, s: &rusttwitch_core::i18n::Strings) -> String {
+    if pct >= 100 {
+        s.sleep_blackout.to_string()
+    } else {
+        format!("{pct}%")
+    }
+}
+
+fn sleep_timer_label(mins: u16, rem_secs: Option<f32>, s: &rusttwitch_core::i18n::Strings) -> String {
+    if let Some(rem) = rem_secs {
+        let rm = ((rem / 60.0).ceil() as u16).max(1);
+        return format!("{rm} {}", s.sleep_min_suffix);
+    }
+    if mins == 0 {
+        s.off.to_string()
+    } else {
+        format!("{mins} {}", s.sleep_min_suffix)
+    }
+}
+
+fn sleep_tint_rgba(filter: SleepColorFilter) -> Option<Color> {
+    match filter {
+        SleepColorFilter::Warm => Some([255, 130, 28, 62]),
+        SleepColorFilter::RedShift => Some([195, 24, 10, 96]),
+        SleepColorFilter::WarmGrayscale => Some([220, 148, 68, 48]),
+        SleepColorFilter::None | SleepColorFilter::Grayscale => None,
+    }
+}
+
 fn render_settings_screen(
     dl: &mut DrawList,
     x: f32,
@@ -1418,6 +1478,12 @@ fn render_settings_screen(
     let rows: Vec<(&str, String)> = vec![
         (s.set_language, s.set_language_val.to_string()),
         (s.set_quality, cfg.preferred_quality.clone()),
+        (s.set_prefer_60fps, if cfg.prefer_60fps { s.on } else { s.off }.to_string()),
+        (s.set_sleep_mode, if cfg.sleep_mode { s.on } else { s.off }.to_string()),
+        (s.set_sleep_dim, sleep_dim_label(cfg.sleep_dim_pct, s)),
+        (s.set_sleep_vol_cap, format!("{}%", cfg.sleep_volume_cap)),
+        (s.set_sleep_color, sleep_color_label(cfg.sleep_color_filter, s).to_string()),
+        (s.set_sleep_timer, sleep_timer_label(cfg.sleep_timer_mins, state.sleep_remaining_secs, s)),
         (s.set_chat_visible, if cfg.chat_visible { s.on } else { s.off }.to_string()),
         (s.set_chat_mode, chat_mode_label(cfg.chat_mode, s).to_string()),
         (s.set_chat_opacity, format!("{}%", cfg.chat_opacity_pct)),
@@ -1607,6 +1673,24 @@ fn render_player_screen(
     }
 
     // Auto-hiding Twitch-Purple OSD
+    // Sleep Mode hardware-video + chat dimming & warm/red tint layer.
+    // Drawn BEFORE OSD/Settings Drawer so controls remain 100% legible even at 100% blackout dimming!
+    if cfg.sleep_mode {
+        let ui_open = state.osd_visible || state.player_settings_open;
+        if let Some(tint) = sleep_tint_rgba(cfg.sleep_color_filter) {
+            dl.rect(0.0, 0.0, LOGICAL_W, LOGICAL_H, 0.0, tint);
+        }
+        let eff_dim = if ui_open {
+            cfg.sleep_dim_pct.min(72)
+        } else {
+            cfg.sleep_dim_pct
+        };
+        if eff_dim > 0 {
+            let a = ((eff_dim as u16) * 255 / 100) as u8;
+            dl.rect(0.0, 0.0, LOGICAL_W, LOGICAL_H, 0.0, [0, 0, 0, a]);
+        }
+    }
+
     let osd_a = (state.anim.osd_alpha * 255.0).clamp(0.0, 255.0) as u8;
     if osd_a > 6 {
         dl.gradient(
@@ -1670,7 +1754,17 @@ fn render_player_screen(
         } else {
             format!("{}: {}", s.btn_chat, s.off)
         };
-        let btns: [(IconKind, &str); 5] = [
+        let sleep_btn_label = if cfg.sleep_mode {
+            if let Some(rem) = state.sleep_remaining_secs {
+                let rm = ((rem / 60.0).ceil() as u16).max(1);
+                format!("{} {}м", s.btn_sleep, rm)
+            } else {
+                format!("{} {}%", s.btn_sleep, cfg.sleep_dim_pct)
+            }
+        } else {
+            s.btn_sleep.to_string()
+        };
+        let btns: [(IconKind, &str); 6] = [
             (
                 if state.player_paused {
                     IconKind::Play
@@ -1680,6 +1774,7 @@ fn render_player_screen(
                 s.btn_play_pause,
             ),
             (IconKind::Chat, chat_btn_label.as_str()),
+            (IconKind::Star, sleep_btn_label.as_str()),
             (IconKind::Settings, s.btn_settings),
             (IconKind::Refresh, s.btn_refresh),
             (IconKind::Back, s.btn_back),
@@ -1687,12 +1782,15 @@ fn render_player_screen(
         let mut bx = 24.0;
         let by = LOGICAL_H - 72.0;
         for (i, (icon, label)) in btns.iter().enumerate() {
-            let bw = (measure_text(label, 15.0, true) + 56.0).max(112.0);
+            let bw = (measure_text(label, 14.5, true) + 48.0).max(96.0);
             let focused = !state.player_settings_open
                 && state.player_focus == PlayerFocus::OsdBar
                 && state.osd_btn_idx == i;
+            let sleep_active = i == 2 && cfg.sleep_mode;
             let fill = if focused {
                 [145, 70, 255, osd_a]
+            } else if sleep_active {
+                [68, 46, 128, (osd_a as u16 * 230 / 255) as u8]
             } else {
                 [31, 31, 38, (osd_a as u16 * 215 / 255) as u8]
             };
@@ -1701,21 +1799,23 @@ fn render_player_screen(
                 by,
                 bw,
                 44.0,
-                10.0,
+                22.0,
                 fill,
                 if focused {
                     [191, 148, 255, osd_a]
+                } else if sleep_active {
+                    [168, 128, 255, osd_a]
                 } else {
                     [60, 60, 72, osd_a]
                 },
                 if focused { 2.0 } else { 1.0 },
             );
-            dl.icon(*icon, bx + 12.0, by + 11.0, 22.0, [255, 255, 255, osd_a]);
-            dl.text(*label, bx + 40.0, by + 13.0, 15.0, [255, 255, 255, osd_a], true);
+            dl.icon(*icon, bx + 11.0, by + 11.0, 20.0, [255, 255, 255, osd_a]);
+            dl.text(*label, bx + 36.0, by + 13.0, 14.5, [255, 255, 255, osd_a], true);
             if !state.player_settings_open {
                 dl.push_hit(bx, by, bw, 44.0, HitTarget::PlayerOsdButton(i));
             }
-            bx += bw + 12.0;
+            bx += bw + 10.0;
         }
 
         if !state.player_status_text.is_empty() {
@@ -1741,6 +1841,11 @@ fn render_player_screen(
 
         let rows: Vec<(&str, String)> = vec![
             (s.set_quality, state.player_quality_label.clone()),
+            (s.set_sleep_mode, if cfg.sleep_mode { s.on } else { s.off }.to_string()),
+            (s.set_sleep_dim, sleep_dim_label(cfg.sleep_dim_pct, s)),
+            (s.set_sleep_vol_cap, format!("{}%", cfg.sleep_volume_cap)),
+            (s.set_sleep_color, sleep_color_label(cfg.sleep_color_filter, s).to_string()),
+            (s.set_sleep_timer, sleep_timer_label(cfg.sleep_timer_mins, state.sleep_remaining_secs, s)),
             (s.set_chat_visible, if cfg.chat_visible { s.on } else { s.off }.to_string()),
             (s.set_chat_mode, chat_mode_label(cfg.chat_mode, s).to_string()),
             (s.set_chat_opacity, format!("{}%", cfg.chat_opacity_pct)),
@@ -1750,23 +1855,43 @@ fn render_player_screen(
             (s.set_language, s.set_language_val.to_string()),
         ];
 
-        for (idx, (label, val)) in rows.iter().enumerate() {
-            let ry = 76.0 + idx as f32 * 64.0;
+        // Smooth viewport window inside the 420px drawer (10 visible rows at 58px pitch)
+        let visible = 10usize;
+        let max_start = rows.len().saturating_sub(visible);
+        let start_idx = state.player_settings_idx.saturating_sub(visible - 2).min(max_start);
+        for (slot, (idx, (label, val))) in rows.iter().enumerate().skip(start_idx).take(visible).enumerate() {
+            let ry = 74.0 + slot as f32 * 58.0;
             let focused = state.player_settings_idx == idx;
-            dl.push_hit(dx + 16.0, ry, dw - 32.0, 54.0, HitTarget::PlayerSettingRow(idx));
+            dl.push_hit(dx + 16.0, ry, dw - 32.0, 50.0, HitTarget::PlayerSettingRow(idx));
+            if focused {
+                dl.focus_glow(dx + 16.0, ry, dw - 32.0, 50.0, 12.0);
+            }
             dl.stroked_rect(
                 dx + 16.0,
                 ry,
                 dw - 32.0,
-                54.0,
-                10.0,
+                50.0,
+                12.0,
                 if focused { theme::BG_CARD_FOCUS } else { theme::BG_CARD },
-                if focused { theme::ACCENT_LIGHT } else { theme::BORDER_SUBTLE },
-                if focused { 2.5 } else { 1.0 },
+                if focused { theme::ACCENT_LIGHT } else { theme::BORDER_HAIRLINE },
+                if focused { 2.4 } else { 1.0 },
             );
-            dl.text(*label, dx + 30.0, ry + 17.0, 16.0, theme::TEXT_PRIMARY, true);
-            let vw = measure_text(val, 15.0, true);
-            dl.text(val, dx + dw - 30.0 - vw, ry + 18.0, 15.0, theme::ACCENT_LIGHT, true);
+            dl.text(*label, dx + 28.0, ry + 16.0, 15.0, theme::TEXT_PRIMARY, true);
+            let is_on = val == s.on;
+            let is_off = val == s.off;
+            let vw = measure_text(val, 13.5, true);
+            let pill_w = (vw + 22.0).max(52.0);
+            let pill_x = dx + dw - 26.0 - pill_w;
+            let pill_bg = if is_on {
+                theme::ACCENT
+            } else if is_off {
+                [42, 46, 58, 255]
+            } else {
+                theme::ACCENT_DIM
+            };
+            let pill_fg = if is_on { theme::WHITE } else if is_off { theme::TEXT_SECONDARY } else { theme::ACCENT_LIGHT };
+            dl.rect(pill_x, ry + 11.0, pill_w, 28.0, 14.0, pill_bg);
+            dl.text(val, pill_x + (pill_w - vw) * 0.5, ry + 17.0, 13.5, pill_fg, true);
         }
     }
 }

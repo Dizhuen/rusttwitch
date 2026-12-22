@@ -28,6 +28,9 @@ use rusttwitch_ui::{
     build_draw_list, ActiveScreen, DrawList, FocusZone, HitTarget, PlayerFocus, RemoteKey,
     UiState, LOGICAL_H, LOGICAL_W,
 };
+use rusttwitch_webos::starfish::{
+    webos_apply_picture_grayscale, webos_enforce_volume_cap, webos_turn_off_screen,
+};
 use rusttwitch_webos::{Gles2Renderer, PlatformEvent, WebOsWindow};
 
 use crate::devmode::DevModeServer;
@@ -80,14 +83,88 @@ fn install_panic_hook() {
     }));
 }
 
-/// Computes exact 1920x1080 Starfish `AcbAPI_setDisplayWindow` coordinates:
-/// - SideBySide + chat visible: exact 16:9 centered on left `(0, 142, 1416, 796)` beside 504px chat.
-/// - Overlay or chat hidden: 100% fullscreen `(0, 0, 1920, 1080)`.
+/// Computes exact 1280x720 even-pixel Starfish `AcbAPI_setDisplayWindow` coordinates
+/// matching `appinfo.json` `"resolution": "1280x720"` on LG webOS 3.5:
+/// - SideBySide + chat visible: exact 16:9 centered on left `(0, 94, 944, 532)` beside 336px chat.
+/// - Overlay or chat hidden: 100% fullscreen `(0, 0, 1280, 720)`.
 fn compute_video_area(cfg: &AppConfig) -> (i32, i32, i32, i32) {
     if cfg.chat_visible && cfg.chat_mode == ChatMode::SideBySide {
-        (0, 142, 1416, 796)
+        (0, 94, 944, 532)
     } else {
-        (0, 0, 1920, 1080)
+        (0, 0, 1280, 720)
+    }
+}
+
+fn effective_volume_pct(cfg: &AppConfig, sleep_remaining_secs: Option<f32>) -> u8 {
+    if !cfg.sleep_mode {
+        return 100;
+    }
+    let cap = cfg.sleep_volume_cap.clamp(10, 100);
+    if let Some(rem) = sleep_remaining_secs {
+        if rem < 60.0 {
+            return ((cap as f32) * (rem.max(0.0) / 60.0)).round() as u8;
+        }
+    }
+    cap
+}
+
+fn sync_sleep_runtime(
+    state: &UiState,
+    cfg: &AppConfig,
+    active_playback: &Option<ActivePlayback>,
+    gl: &mut Gles2Renderer,
+    last_grayscale: &mut bool,
+    last_sent_vol: &mut u8,
+) {
+    let shader_mode = if cfg.sleep_mode {
+        cfg.sleep_color_filter.shader_mode()
+    } else {
+        0
+    };
+    gl.set_color_mode(shader_mode);
+
+    let want_gray = cfg.sleep_mode && cfg.sleep_color_filter.is_grayscale();
+    if want_gray != *last_grayscale {
+        *last_grayscale = want_gray;
+        thread::spawn(move || {
+            webos_apply_picture_grayscale(want_gray);
+        });
+    }
+
+    let want_vol = effective_volume_pct(cfg, state.sleep_remaining_secs);
+    if want_vol != *last_sent_vol {
+        *last_sent_vol = want_vol;
+        if let Some(p) = active_playback.as_ref() {
+            p.set_volume(want_vol);
+        }
+    }
+}
+
+fn apply_sleep_mode_change(
+    state: &mut UiState,
+    cfg: &mut AppConfig,
+    active_playback: &Option<ActivePlayback>,
+) {
+    if cfg.sleep_mode {
+        if cfg.sleep_timer_mins > 0 && state.sleep_remaining_secs.is_none() {
+            state.sleep_remaining_secs = Some((cfg.sleep_timer_mins as f32) * 60.0);
+        }
+        if cfg.sleep_hide_chat && cfg.chat_visible {
+            cfg.chat_visible = false;
+            sync_video_area(cfg, active_playback);
+        }
+        state.show_toast(if cfg.language == rusttwitch_core::i18n::Language::Ru {
+            format!("Режим сна включён (затемнение {}%, макс. звук {}%)", cfg.sleep_dim_pct, cfg.sleep_volume_cap)
+        } else {
+            format!("Sleep Mode ON (dim {}%, vol cap {}%)", cfg.sleep_dim_pct, cfg.sleep_volume_cap)
+        });
+    } else {
+        state.sleep_remaining_secs = None;
+        state.show_toast(if cfg.language == rusttwitch_core::i18n::Language::Ru {
+            "Режим сна выключен"
+        } else {
+            "Sleep Mode OFF"
+        });
     }
 }
 
@@ -215,8 +292,16 @@ fn main() {
     spawn_load_home(Arc::clone(&http), msg_tx.clone());
     spawn_load_categories(Arc::clone(&http), msg_tx.clone());
 
+    if cfg.sleep_mode && cfg.sleep_timer_mins > 0 {
+        state.sleep_remaining_secs = Some((cfg.sleep_timer_mins as f32) * 60.0);
+    }
+
     let mut active_playback: Option<ActivePlayback> = None;
     let mut auth_stop: Option<Arc<AtomicBool>> = None;
+    let mut last_grayscale = false;
+    let mut last_sent_vol = 100u8;
+    let mut last_vol_cap_check = Instant::now();
+    let has_luna_send = std::path::Path::new("/usr/bin/luna-send").exists();
     let mut ui_dirty = true;
     let mut dl = DrawList::default();
     let mut events = Vec::new();
@@ -250,13 +335,13 @@ fn main() {
                     state.category_streams = list;
                 }
                 AsyncMsg::CategoryStreams(_, Err(e)) => {
-                    state.status_toast = Some(e);
+                    state.show_toast(e);
                 }
                 AsyncMsg::SearchResults(Ok(list)) => {
                     state.search_results = list;
                 }
                 AsyncMsg::SearchResults(Err(e)) => {
-                    state.status_toast = Some(e);
+                    state.show_toast(e);
                 }
                 AsyncMsg::FollowingStreams(Ok(list)) => {
                     state.following_streams = list;
@@ -306,7 +391,7 @@ fn main() {
                     let uname = tokens.user_login.clone();
                     cfg.auth = tokens;
                     let _ = cfg.save_to(&cfg_dir);
-                    state.status_toast = Some(if cfg.language == rusttwitch_core::i18n::Language::Ru {
+                    state.show_toast(if cfg.language == rusttwitch_core::i18n::Language::Ru {
                         format!("Вход выполнен: @{uname}")
                     } else {
                         format!("Signed in as @{uname}")
@@ -418,6 +503,58 @@ fn main() {
             }
         }
 
+        // 4b. Toast auto-dismiss timer
+        if state.toast_timer_secs > 0.0 {
+            state.toast_timer_secs -= dt;
+            if state.toast_timer_secs <= 0.0 {
+                state.toast_timer_secs = 0.0;
+                state.status_toast = None;
+                ui_dirty = true;
+            }
+        }
+
+        // 4c. Sleep Mode runtime: countdown, gentle 60s audio fade-out, TV volume ceiling, screen off
+        if cfg.sleep_mode {
+            if let Some(rem) = state.sleep_remaining_secs {
+                let prev_min = (rem / 60.0).ceil() as i32;
+                let next = (rem - dt).max(0.0);
+                let next_min = (next / 60.0).ceil() as i32;
+                if next <= 0.0 {
+                    state.sleep_remaining_secs = None;
+                    if state.screen == ActiveScreen::Player {
+                        exit_player(&mut state, &cfg, &mut cfg_dirty, &cfg_dir, &mut active_playback, &mut gl);
+                    }
+                    thread::spawn(webos_turn_off_screen);
+                    state.show_toast(if cfg.language == rusttwitch_core::i18n::Language::Ru {
+                        "Таймер сна завершён"
+                    } else {
+                        "Sleep timer finished"
+                    });
+                    ui_dirty = true;
+                } else {
+                    state.sleep_remaining_secs = Some(next);
+                    if prev_min != next_min || (next < 60.0 && (rem as i32) != (next as i32)) {
+                        ui_dirty = true;
+                    }
+                }
+            }
+            if has_luna_send && last_vol_cap_check.elapsed() >= Duration::from_millis(2500) {
+                last_vol_cap_check = Instant::now();
+                let cap = effective_volume_pct(&cfg, state.sleep_remaining_secs);
+                thread::spawn(move || {
+                    webos_enforce_volume_cap(cap);
+                });
+            }
+        }
+        sync_sleep_runtime(
+            &state,
+            &cfg,
+            &active_playback,
+            &mut gl,
+            &mut last_grayscale,
+            &mut last_sent_vol,
+        );
+
         // 5. Step 60 FPS animations
         let t_rail = state.target_rail_w();
         let t_scroll = state.target_scroll_y();
@@ -512,6 +649,9 @@ fn main() {
         }
     }
 
+    if last_grayscale {
+        webos_apply_picture_grayscale(false);
+    }
     if cfg_dirty {
         let _ = cfg.save_to(&cfg_dir);
     }
@@ -606,10 +746,10 @@ fn handle_account_setting_action(
         state.following_streams.clear();
         state.auth_device = None;
         state.auth_waiting = false;
-        state.status_toast = Some(if cfg.language == rusttwitch_core::i18n::Language::Ru {
-            "Вы вышли из аккаунта Twitch".to_string()
+        state.show_toast(if cfg.language == rusttwitch_core::i18n::Language::Ru {
+            "Вы вышли из аккаунта Twitch"
         } else {
-            "Signed out of Twitch".to_string()
+            "Signed out of Twitch"
         });
     } else {
         state.rail_idx = 3;
@@ -735,10 +875,10 @@ fn handle_pointer_click(
             HitTarget::SettingsRow(idx) => {
                 state.focus = FocusZone::Content;
                 state.settings_idx = idx;
-                if idx == 9 {
+                if idx == 15 {
                     handle_account_setting_action(state, cfg, cfg_dir, auth_stop, http, tx);
                 } else {
-                    step_main_setting(idx, true, cfg, cfg_dirty);
+                    step_main_setting(idx, true, state, cfg, cfg_dirty, active_playback);
                 }
             }
             HitTarget::AuthAction => {
@@ -761,7 +901,7 @@ fn handle_wheel(dy: i32, state: &mut UiState) {
         if state.player_settings_open {
             if up {
                 state.player_settings_idx = state.player_settings_idx.saturating_sub(1);
-            } else if state.player_settings_idx < 7 {
+            } else if state.player_settings_idx < 12 {
                 state.player_settings_idx += 1;
             }
         }
@@ -801,7 +941,7 @@ fn handle_wheel(dy: i32, state: &mut UiState) {
         ActiveScreen::Settings => {
             if up {
                 state.settings_idx = state.settings_idx.saturating_sub(1);
-            } else if state.settings_idx < 10 {
+            } else if state.settings_idx < 16 {
                 state.settings_idx += 1;
             }
         }
@@ -834,6 +974,11 @@ fn activate_player_osd_button(
             sync_video_area(cfg, active_playback);
         }
         2 => {
+            cfg.sleep_mode = !cfg.sleep_mode;
+            *cfg_dirty = true;
+            apply_sleep_mode_change(state, cfg, active_playback);
+        }
+        3 => {
             state.player_settings_open = !state.player_settings_open;
             if state.player_settings_open {
                 state.player_focus = PlayerFocus::SettingsDrawer;
@@ -842,12 +987,12 @@ fn activate_player_osd_button(
                 state.player_focus = PlayerFocus::OsdBar;
             }
         }
-        3 => {
+        4 => {
             if let Some(st) = state.active_stream.clone() {
                 open_stream(st, state, cfg, active_playback, gl, http, tx);
             }
         }
-        4 => {
+        5 => {
             exit_player(state, cfg, cfg_dirty, cfg_dir, active_playback, gl);
         }
         _ => {}
@@ -887,32 +1032,70 @@ fn step_player_setting(
             }
         }
         1 => {
+            cfg.sleep_mode = !cfg.sleep_mode;
+            *cfg_dirty = true;
+            apply_sleep_mode_change(state, cfg, active_playback);
+        }
+        2 => {
+            cfg.sleep_dim_pct = step_sleep_dim(cfg.sleep_dim_pct, forward);
+            if !cfg.sleep_mode && cfg.sleep_dim_pct > 0 {
+                cfg.sleep_mode = true;
+                apply_sleep_mode_change(state, cfg, active_playback);
+            }
+            *cfg_dirty = true;
+        }
+        3 => {
+            cfg.sleep_volume_cap = step_sleep_vol_cap(cfg.sleep_volume_cap, forward);
+            *cfg_dirty = true;
+        }
+        4 => {
+            cfg.sleep_color_filter = cfg.sleep_color_filter.step(forward);
+            if !cfg.sleep_mode && cfg.sleep_color_filter != rusttwitch_core::config::SleepColorFilter::None {
+                cfg.sleep_mode = true;
+                apply_sleep_mode_change(state, cfg, active_playback);
+            }
+            *cfg_dirty = true;
+        }
+        5 => {
+            cfg.sleep_timer_mins = step_sleep_timer(cfg.sleep_timer_mins, forward);
+            state.sleep_remaining_secs = if cfg.sleep_timer_mins > 0 {
+                Some((cfg.sleep_timer_mins as f32) * 60.0)
+            } else {
+                None
+            };
+            if cfg.sleep_timer_mins > 0 && !cfg.sleep_mode {
+                cfg.sleep_mode = true;
+                apply_sleep_mode_change(state, cfg, active_playback);
+            }
+            *cfg_dirty = true;
+        }
+        6 => {
             cfg.chat_visible = !cfg.chat_visible;
             *cfg_dirty = true;
             sync_video_area(cfg, active_playback);
         }
-        2 => {
+        7 => {
             cfg.chat_mode = cfg.chat_mode.toggle();
             *cfg_dirty = true;
             sync_video_area(cfg, active_playback);
         }
-        3 => {
+        8 => {
             cfg.chat_opacity_pct = step_opacity(cfg.chat_opacity_pct, forward);
             *cfg_dirty = true;
         }
-        4 => {
+        9 => {
             cfg.chat_font_scale_pct = step_font_scale(cfg.chat_font_scale_pct, forward);
             *cfg_dirty = true;
         }
-        5 => {
+        10 => {
             cfg.seventv_enabled = !cfg.seventv_enabled;
             *cfg_dirty = true;
         }
-        6 => {
+        11 => {
             cfg.low_latency = !cfg.low_latency;
             *cfg_dirty = true;
         }
-        7 => {
+        12 => {
             cfg.language = cfg.language.toggle();
             *cfg_dirty = true;
         }
@@ -995,7 +1178,47 @@ fn step_font_scale(cur: u8, forward: bool) -> u8 {
     }
 }
 
-fn step_main_setting(idx: usize, forward: bool, cfg: &mut AppConfig, cfg_dirty: &mut bool) {
+fn step_sleep_dim(cur: u8, forward: bool) -> u8 {
+    let snapped = (cur / 10) * 10;
+    if forward {
+        if snapped >= 100 { 0 } else { snapped + 10 }
+    } else if snapped == 0 {
+        100
+    } else {
+        snapped - 10
+    }
+}
+
+fn step_sleep_vol_cap(cur: u8, forward: bool) -> u8 {
+    let snapped = (cur.clamp(10, 100) / 5) * 5;
+    if forward {
+        if snapped >= 100 { 10 } else { snapped + 5 }
+    } else if snapped <= 10 {
+        100
+    } else {
+        snapped - 5
+    }
+}
+
+fn step_sleep_timer(cur: u16, forward: bool) -> u16 {
+    const PRESETS: &[u16] = &[0, 15, 30, 45, 60, 90, 120];
+    let idx = PRESETS.iter().position(|&v| v >= cur).unwrap_or(0);
+    let next = if forward {
+        (idx + 1) % PRESETS.len()
+    } else {
+        (idx + PRESETS.len() - 1) % PRESETS.len()
+    };
+    PRESETS[next]
+}
+
+fn step_main_setting(
+    idx: usize,
+    forward: bool,
+    state: &mut UiState,
+    cfg: &mut AppConfig,
+    cfg_dirty: &mut bool,
+    active_playback: &Option<ActivePlayback>,
+) {
     match idx {
         0 => {
             cfg.language = cfg.language.toggle();
@@ -1022,30 +1245,60 @@ fn step_main_setting(idx: usize, forward: bool, cfg: &mut AppConfig, cfg_dirty: 
             *cfg_dirty = true;
         }
         2 => {
-            cfg.chat_visible = !cfg.chat_visible;
+            cfg.prefer_60fps = !cfg.prefer_60fps;
             *cfg_dirty = true;
         }
         3 => {
-            cfg.chat_mode = cfg.chat_mode.toggle();
+            cfg.sleep_mode = !cfg.sleep_mode;
             *cfg_dirty = true;
+            apply_sleep_mode_change(state, cfg, active_playback);
         }
         4 => {
-            cfg.chat_opacity_pct = step_opacity(cfg.chat_opacity_pct, forward);
+            cfg.sleep_dim_pct = step_sleep_dim(cfg.sleep_dim_pct, forward);
             *cfg_dirty = true;
         }
         5 => {
-            cfg.chat_font_scale_pct = step_font_scale(cfg.chat_font_scale_pct, forward);
+            cfg.sleep_volume_cap = step_sleep_vol_cap(cfg.sleep_volume_cap, forward);
             *cfg_dirty = true;
         }
         6 => {
-            cfg.seventv_enabled = !cfg.seventv_enabled;
+            cfg.sleep_color_filter = cfg.sleep_color_filter.step(forward);
             *cfg_dirty = true;
         }
         7 => {
-            cfg.low_latency = !cfg.low_latency;
+            cfg.sleep_timer_mins = step_sleep_timer(cfg.sleep_timer_mins, forward);
+            state.sleep_remaining_secs = if cfg.sleep_mode && cfg.sleep_timer_mins > 0 {
+                Some((cfg.sleep_timer_mins as f32) * 60.0)
+            } else {
+                None
+            };
             *cfg_dirty = true;
         }
         8 => {
+            cfg.chat_visible = !cfg.chat_visible;
+            *cfg_dirty = true;
+        }
+        9 => {
+            cfg.chat_mode = cfg.chat_mode.toggle();
+            *cfg_dirty = true;
+        }
+        10 => {
+            cfg.chat_opacity_pct = step_opacity(cfg.chat_opacity_pct, forward);
+            *cfg_dirty = true;
+        }
+        11 => {
+            cfg.chat_font_scale_pct = step_font_scale(cfg.chat_font_scale_pct, forward);
+            *cfg_dirty = true;
+        }
+        12 => {
+            cfg.seventv_enabled = !cfg.seventv_enabled;
+            *cfg_dirty = true;
+        }
+        13 => {
+            cfg.low_latency = !cfg.low_latency;
+            *cfg_dirty = true;
+        }
+        14 => {
             cfg.animations_enabled = !cfg.animations_enabled;
             *cfg_dirty = true;
         }
@@ -1102,7 +1355,7 @@ fn handle_remote_key(
                 RemoteKey::Up => {
                     state.player_settings_idx = state.player_settings_idx.saturating_sub(1);
                 }
-                RemoteKey::Down if state.player_settings_idx < 7 => {
+                RemoteKey::Down if state.player_settings_idx < 12 => {
                     state.player_settings_idx += 1;
                 }
                 RemoteKey::Left => {
@@ -1257,7 +1510,7 @@ fn handle_remote_key(
                 state.osd_timer_secs = 7.0;
             }
             RemoteKey::Right => {
-                if state.osd_btn_idx < 4 {
+                if state.osd_btn_idx < 5 {
                     state.osd_btn_idx += 1;
                 } else if cfg.chat_visible {
                     state.player_focus = PlayerFocus::ChatClose;
@@ -1448,8 +1701,8 @@ fn handle_remote_key(
                 state.focus = FocusZone::Rail;
             }
             RemoteKey::Left => {
-                if state.settings_idx <= 8 {
-                    step_main_setting(state.settings_idx, false, cfg, cfg_dirty);
+                if state.settings_idx <= 14 {
+                    step_main_setting(state.settings_idx, false, state, cfg, cfg_dirty, active_playback);
                 } else {
                     if *cfg_dirty {
                         let _ = cfg.save_to(cfg_dir);
@@ -1459,14 +1712,14 @@ fn handle_remote_key(
                 }
             }
             RemoteKey::Right | RemoteKey::Ok => {
-                if state.settings_idx == 9 {
+                if state.settings_idx == 15 {
                     handle_account_setting_action(state, cfg, cfg_dir, auth_stop, http, tx);
                 } else {
-                    step_main_setting(state.settings_idx, true, cfg, cfg_dirty);
+                    step_main_setting(state.settings_idx, true, state, cfg, cfg_dirty, active_playback);
                 }
             }
             RemoteKey::Up => state.settings_idx = state.settings_idx.saturating_sub(1),
-            RemoteKey::Down if state.settings_idx < 10 => {
+            RemoteKey::Down if state.settings_idx < 16 => {
                 state.settings_idx += 1;
             }
             _ => {}
@@ -1645,6 +1898,15 @@ fn open_stream(
     state.chat_messages.clear();
     state.chat_connected = false;
     state.seventv_emote_count = 0;
+    let same_stream = state
+        .active_stream
+        .as_ref()
+        .map(|s| s.login.eq_ignore_ascii_case(&stream.login))
+        .unwrap_or(false);
+    if !same_stream {
+        state.player_quality_label = cfg.preferred_quality.clone();
+        state.player_quality_idx = 0;
+    }
     state.player_status_text = strings(cfg.language).player_buffering.to_string();
     state.active_stream = Some(stream.clone());
 
@@ -1654,11 +1916,14 @@ fn open_stream(
         state.player_quality_label.clone()
     };
     let area = compute_video_area(cfg);
+    let init_vol = effective_volume_pct(cfg, state.sleep_remaining_secs);
     *active_playback = Some(ActivePlayback::start(
         http,
         stream,
         pref,
+        cfg.prefer_60fps,
         area,
+        init_vol,
         cfg.seventv_enabled,
         cfg.low_latency,
         tx,
@@ -1731,7 +1996,7 @@ fn run_render_screens(out_dir: &std::path::Path, cfg: &AppConfig) {
             std::process::exit(1);
         }
     }
-    println!("Rendered 5 verification screens to {}", out_dir.display());
+    println!("Rendered 6 verification screens to {}", out_dir.display());
 }
 
 fn sample_ui_state() -> UiState {
