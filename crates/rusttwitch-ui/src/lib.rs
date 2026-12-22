@@ -2,12 +2,13 @@
 
 pub mod font_atlas;
 pub mod icon_atlas;
+pub mod qr;
 pub mod software;
 
 use rusttwitch_core::config::{AppConfig, ChatMode};
-use rusttwitch_core::i18n::{strings, Language};
+use rusttwitch_core::i18n::strings;
 use rusttwitch_core::models::{
-    format_viewers, CategoryInfo, ChatBadge, ChatMessage, ChatSpan, StreamInfo,
+    format_viewers, CategoryInfo, ChatBadge, ChatMessage, ChatSpan, DeviceCodeInfo, StreamInfo,
 };
 
 use crate::font_atlas::measure_text;
@@ -21,19 +22,21 @@ pub type Color = [u8; 4];
 pub mod theme {
     use super::Color;
     pub const BG_TRANSPARENT: Color = [0, 0, 0, 0];
-    pub const BG_CANVAS: Color = [14, 14, 16, 255]; // #0E0E10
-    pub const BG_RAIL: Color = [20, 20, 24, 255]; // #141418
-    pub const BG_SURFACE: Color = [24, 24, 27, 255]; // #18181B
-    pub const BG_CARD: Color = [31, 31, 35, 255]; // #1F1F23
-    pub const BG_CARD_FOCUS: Color = [42, 42, 50, 255]; // #2A2A32
+    pub const BG_CANVAS: Color = [11, 12, 16, 255]; // #0B0C10 deep slate canvas
+    pub const BG_RAIL: Color = [17, 18, 22, 255]; // #111216 sidebar rail
+    pub const BG_SURFACE: Color = [21, 23, 29, 255]; // #15171D elevated panel / drawer
+    pub const BG_CARD: Color = [27, 30, 38, 255]; // #1B1E26 resting card
+    pub const BG_CARD_FOCUS: Color = [38, 42, 53, 255]; // #262A35 focused surface
     pub const ACCENT: Color = [145, 70, 255, 255]; // #9146FF Twitch Purple
-    pub const ACCENT_LIGHT: Color = [191, 148, 255, 255]; // #BF94FF
-    pub const ACCENT_DIM: Color = [145, 70, 255, 55];
-    pub const LIVE_RED: Color = [235, 4, 0, 255]; // #EB0400
-    pub const TEXT_PRIMARY: Color = [239, 239, 241, 255]; // #EFEFF1
-    pub const TEXT_SECONDARY: Color = [173, 173, 184, 255]; // #ADADB8
-    pub const TEXT_MUTED: Color = [118, 118, 132, 255];
-    pub const BORDER_SUBTLE: Color = [54, 54, 62, 255];
+    pub const ACCENT_LIGHT: Color = [191, 148, 255, 255]; // #BF94FF crisp focus ring
+    pub const ACCENT_DIM: Color = [145, 70, 255, 52];
+    pub const ACCENT_GLOW: Color = [145, 70, 255, 88]; // soft outer focus halo
+    pub const LIVE_RED: Color = [235, 16, 20, 255]; // #EB1014
+    pub const TEXT_PRIMARY: Color = [242, 244, 246, 255]; // #F2F4F6
+    pub const TEXT_SECONDARY: Color = [169, 177, 188, 255]; // #A9B1BC
+    pub const TEXT_MUTED: Color = [110, 119, 132, 255]; // #6E7784
+    pub const BORDER_SUBTLE: Color = [42, 46, 58, 255]; // #2A2E3A
+    pub const BORDER_HAIRLINE: Color = [255, 255, 255, 22]; // subtle glass hairline
     pub const WHITE: Color = [255, 255, 255, 255];
 }
 
@@ -100,6 +103,24 @@ pub enum DrawCmd {
         top: Color,
         bot: Color,
     },
+    HorizGradientRect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        left: Color,
+        right: Color,
+    },
+    ShadowRect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        blur: f32,
+        color: Color,
+    },
     Circle {
         cx: f32,
         cy: f32,
@@ -144,6 +165,7 @@ pub enum HitTarget {
     PlayerOsdButton(usize),
     PlayerChatToggle,
     PlayerSettingRow(usize),
+    AuthAction,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -231,6 +253,82 @@ impl DrawList {
             top,
             bot,
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn horiz_gradient_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        left: Color,
+        right: Color,
+    ) {
+        self.cmds.push(DrawCmd::HorizGradientRect {
+            x,
+            y,
+            w,
+            h,
+            radius,
+            left,
+            right,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn shadow_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, blur: f32, color: Color) {
+        self.cmds.push(DrawCmd::ShadowRect {
+            x,
+            y,
+            w,
+            h,
+            radius,
+            blur,
+            color,
+        });
+    }
+
+    pub fn focus_glow(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+        self.shadow_rect(x - 3.0, y - 3.0, w + 6.0, h + 6.0, radius + 3.0, 12.0, theme::ACCENT_GLOW);
+    }
+
+    pub fn circle(&mut self, cx: f32, cy: f32, r: f32, color: Color) {
+        self.cmds.push(DrawCmd::Circle { cx, cy, r, color });
+    }
+
+    pub fn qr_code(&mut self, url: &str, x: f32, y: f32, size: f32) {
+        let qr = crate::qr::encode_qr(url);
+        let pad = 12.0;
+        self.rect(x, y, size, size, 14.0, theme::WHITE);
+        let inner = size - pad * 2.0;
+        let cell = (inner / qr.size as f32).floor().max(2.0);
+        let used = cell * qr.size as f32;
+        let ox = x + (size - used) * 0.5;
+        let oy = y + (size - used) * 0.5;
+        let dark: Color = [15, 16, 22, 255];
+        for row in 0..qr.size {
+            let mut col = 0;
+            while col < qr.size {
+                if qr.get(col, row) {
+                    let start = col;
+                    while col < qr.size && qr.get(col, row) {
+                        col += 1;
+                    }
+                    self.rect(
+                        ox + start as f32 * cell,
+                        oy + row as f32 * cell,
+                        (col - start) as f32 * cell,
+                        cell,
+                        0.0,
+                        dark,
+                    );
+                } else {
+                    col += 1;
+                }
+            }
+        }
     }
 
     pub fn icon(&mut self, kind: IconKind, x: f32, y: f32, size: f32, tint: Color) {
@@ -398,6 +496,11 @@ pub struct UiState {
     pub chat_connected: bool,
     pub seventv_emote_count: usize,
 
+    // Twitch TV OAuth Device Code Flow state
+    pub auth_device: Option<DeviceCodeInfo>,
+    pub auth_waiting: bool,
+    pub auth_status_text: String,
+
     // DevMode info
     pub devmode_url: String,
     pub devmode_pin: String,
@@ -448,6 +551,9 @@ impl Default for UiState {
             chat_messages: Vec::new(),
             chat_connected: false,
             seventv_emote_count: 0,
+            auth_device: None,
+            auth_waiting: false,
+            auth_status_text: String::new(),
             devmode_url: String::new(),
             devmode_pin: String::new(),
             anim: UiAnimState::default(),
@@ -500,7 +606,19 @@ impl UiState {
 
     pub fn target_scroll_y(&self) -> f32 {
         match self.screen {
-            ActiveScreen::Home | ActiveScreen::CategoryStreams | ActiveScreen::Following => {
+            ActiveScreen::Home => {
+                if self.grid_idx == 0 {
+                    0.0
+                } else {
+                    let row = (self.grid_idx - 1) / 4;
+                    if row >= 1 {
+                        220.0 + ((row - 1) as f32) * 238.0
+                    } else {
+                        0.0
+                    }
+                }
+            }
+            ActiveScreen::CategoryStreams | ActiveScreen::Following => {
                 let row = self.grid_idx / 4;
                 if row >= 2 {
                     ((row - 1) as f32) * 238.0
@@ -553,6 +671,26 @@ pub fn truncate_text(text: &str, size: f32, bold: bool, max_w: f32) -> String {
     out
 }
 
+/// Deterministic soft-saturated avatar color from a channel login.
+fn avatar_color(login: &str) -> Color {
+    let mut h: u32 = 2166136261;
+    for b in login.bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(16777619);
+    }
+    const PALETTE: [Color; 8] = [
+        [145, 70, 255, 255],
+        [56, 139, 253, 255],
+        [235, 69, 158, 255],
+        [46, 184, 134, 255],
+        [240, 140, 46, 255],
+        [120, 100, 245, 255],
+        [224, 72, 86, 255],
+        [42, 168, 212, 255],
+    ];
+    PALETTE[(h as usize) % PALETTE.len()]
+}
+
 /// Renders the current `UiState` into `dl` (`1280x720` logical coordinates).
 pub fn build_draw_list(state: &UiState, cfg: &AppConfig, dl: &mut DrawList) {
     let s = strings(cfg.language);
@@ -566,20 +704,23 @@ pub fn build_draw_list(state: &UiState, cfg: &AppConfig, dl: &mut DrawList) {
     dl.reset(theme::BG_CANVAS);
 
     let rail_w = state.anim.rail_w.max(76.0);
+    // Subtle Spotifast-style ambient top gradient wash behind content
+    dl.gradient(
+        rail_w,
+        0.0,
+        LOGICAL_W - rail_w,
+        340.0,
+        0.0,
+        [34, 22, 58, 175],
+        [11, 12, 16, 0],
+    );
+
     let content_x = rail_w + 26.0;
     let content_w = LOGICAL_W - content_x - 28.0;
 
     match state.screen {
         ActiveScreen::Home => {
-            render_stream_grid(
-                dl,
-                s.section_top_live,
-                &state.top_streams,
-                content_x,
-                content_w,
-                state,
-                s,
-            );
+            render_home_screen(dl, &state.top_streams, content_x, content_w, state, s);
         }
         ActiveScreen::Browse => {
             render_categories_grid(dl, content_x, content_w, state, s);
@@ -596,6 +737,8 @@ pub fn build_draw_list(state: &UiState, cfg: &AppConfig, dl: &mut DrawList) {
                 &state.category_streams,
                 content_x,
                 content_w,
+                76.0 - state.anim.scroll_y,
+                0,
                 state,
                 s,
             );
@@ -604,38 +747,7 @@ pub fn build_draw_list(state: &UiState, cfg: &AppConfig, dl: &mut DrawList) {
             render_search_screen(dl, content_x, content_w, state, s);
         }
         ActiveScreen::Following => {
-            if !cfg.auth.is_signed_in() {
-                render_header(dl, content_x, s.section_following, None);
-                dl.stroked_rect(
-                    content_x,
-                    110.0,
-                    content_w.min(720.0),
-                    110.0,
-                    14.0,
-                    theme::BG_CARD,
-                    theme::BORDER_SUBTLE,
-                    1.5,
-                );
-                dl.text_clipped(
-                    s.following_signed_out,
-                    content_x + 24.0,
-                    152.0,
-                    20.0,
-                    theme::TEXT_SECONDARY,
-                    false,
-                    670.0,
-                );
-            } else {
-                render_stream_grid(
-                    dl,
-                    s.section_following,
-                    &state.following_streams,
-                    content_x,
-                    content_w,
-                    state,
-                    s,
-                );
-            }
+            render_following_screen(dl, content_x, content_w, state, cfg, s);
         }
         ActiveScreen::Settings => {
             render_settings_screen(dl, content_x, content_w, state, cfg, s);
@@ -643,47 +755,42 @@ pub fn build_draw_list(state: &UiState, cfg: &AppConfig, dl: &mut DrawList) {
         ActiveScreen::Player => {}
     }
 
-    // Left navigation rail rendered on top so expanded rail overlays smoothly.
-    render_rail(dl, rail_w, state, cfg.language);
+    // Left navigation rail rendered on top so expanded rail overlays with soft shadow.
+    render_rail(dl, rail_w, state, cfg);
 
-    // Bottom subtle remote hint bar.
-    dl.rect(rail_w, LOGICAL_H - 34.0, LOGICAL_W - rail_w, 34.0, 0.0, [14, 14, 16, 230]);
-    dl.text(
-        s.hint_remote,
-        rail_w + 26.0,
-        LOGICAL_H - 25.0,
-        14.0,
-        theme::TEXT_MUTED,
-        false,
-    );
-
+    // Floating top-center Spotifast-style pill toast
     if let Some(toast) = &state.status_toast {
-        let tw = measure_text(toast, 16.0, true).min(560.0) + 32.0;
-        let tx = LOGICAL_W - tw - 24.0;
+        let tw = measure_text(toast, 15.5, true).min(560.0) + 38.0;
+        let tx = ((LOGICAL_W - tw) * 0.5).max(rail_w + 16.0);
+        dl.shadow_rect(tx, 18.0, tw, 40.0, 20.0, 14.0, [0, 0, 0, 150]);
         dl.stroked_rect(
             tx,
-            20.0,
+            18.0,
             tw,
             40.0,
-            10.0,
-            [32, 20, 52, 240],
-            theme::ACCENT,
-            1.5,
+            20.0,
+            [26, 22, 40, 245],
+            theme::ACCENT_LIGHT,
+            1.4,
         );
-        dl.text_clipped(toast, tx + 16.0, 30.0, 16.0, theme::WHITE, true, tw - 32.0);
+        dl.text_clipped(toast, tx + 19.0, 29.0, 15.5, theme::WHITE, true, tw - 38.0);
     }
 }
 
-fn render_rail(dl: &mut DrawList, rail_w: f32, state: &UiState, lang: Language) {
-    let s = strings(lang);
+fn render_rail(dl: &mut DrawList, rail_w: f32, state: &UiState, cfg: &AppConfig) {
+    let s = strings(cfg.language);
+    if rail_w > 90.0 {
+        dl.shadow_rect(0.0, 0.0, rail_w, LOGICAL_H, 0.0, 22.0, [0, 0, 0, 165]);
+    }
     dl.rect(0.0, 0.0, rail_w, LOGICAL_H, 0.0, theme::BG_RAIL);
-    dl.rect(rail_w - 1.0, 0.0, 1.0, LOGICAL_H, 0.0, theme::BORDER_SUBTLE);
+    dl.rect(rail_w - 1.0, 0.0, 1.0, LOGICAL_H, 0.0, theme::BORDER_HAIRLINE);
 
     // Brand logo at top
-    dl.icon(IconKind::TwitchLogo, 18.0, 22.0, 38.0, theme::WHITE);
+    dl.icon(IconKind::TwitchLogo, 19.0, 20.0, 36.0, theme::WHITE);
     if rail_w > 130.0 {
-        dl.text(s.app_name, 66.0, 28.0, 22.0, theme::WHITE, true);
+        dl.text(s.app_name, 66.0, 27.0, 21.0, theme::WHITE, true);
     }
+    dl.rect(14.0, 74.0, rail_w - 28.0, 1.0, 0.0, theme::BORDER_HAIRLINE);
 
     let items = [
         (IconKind::Home, s.nav_home, ActiveScreen::Home),
@@ -694,26 +801,27 @@ fn render_rail(dl: &mut DrawList, rail_w: f32, state: &UiState, lang: Language) 
     ];
 
     for (idx, (icon, label, scr)) in items.iter().enumerate() {
-        let y = 104.0 + idx as f32 * 64.0;
-        dl.push_hit(0.0, y, rail_w, 54.0, HitTarget::RailItem(idx));
+        let y = 94.0 + idx as f32 * 58.0;
+        dl.push_hit(0.0, y, rail_w, 50.0, HitTarget::RailItem(idx));
         let active = state.screen == *scr
             || (*scr == ActiveScreen::Browse && state.screen == ActiveScreen::CategoryStreams);
         let focused = state.focus == FocusZone::Rail && state.rail_idx == idx;
 
         if focused {
+            dl.focus_glow(10.0, y, rail_w - 20.0, 48.0, 12.0);
             dl.stroked_rect(
                 10.0,
                 y,
                 rail_w - 20.0,
-                50.0,
+                48.0,
                 12.0,
                 theme::ACCENT,
                 theme::ACCENT_LIGHT,
                 2.0,
             );
         } else if active {
-            dl.rect(10.0, y, rail_w - 20.0, 50.0, 12.0, theme::ACCENT_DIM);
-            dl.rect(0.0, y + 10.0, 4.0, 30.0, 2.0, theme::ACCENT);
+            dl.rect(10.0, y, rail_w - 20.0, 48.0, 12.0, theme::ACCENT_DIM);
+            dl.rect(4.0, y + 10.0, 4.0, 28.0, 2.0, theme::ACCENT);
         }
 
         let tint = if focused || active {
@@ -721,53 +829,199 @@ fn render_rail(dl: &mut DrawList, rail_w: f32, state: &UiState, lang: Language) 
         } else {
             theme::TEXT_SECONDARY
         };
-        dl.icon(*icon, 23.0, y + 11.0, 28.0, tint);
+        dl.icon(*icon, 24.0, y + 11.0, 26.0, tint);
         if rail_w > 130.0 {
-            dl.text_clipped(*label, 64.0, y + 15.0, 18.0, tint, focused || active, rail_w - 78.0);
+            dl.text_clipped(*label, 62.0, y + 14.0, 17.0, tint, focused || active, rail_w - 76.0);
         }
     }
-}
 
-fn render_header(dl: &mut DrawList, x: f32, title: &str, count: Option<usize>) {
-    dl.text(title, x, 24.0, 28.0, theme::TEXT_PRIMARY, true);
-    if let Some(n) = count {
-        let badge = format!("{n}");
-        let tx = x + measure_text(title, 28.0, true) + 14.0;
-        dl.rect(tx, 27.0, 42.0, 24.0, 12.0, theme::ACCENT_DIM);
-        dl.text(&badge, tx + 11.0, 31.0, 15.0, theme::ACCENT_LIGHT, true);
+    // Bottom User Profile Badge (shortcut to Following / Sign In)
+    let py = LOGICAL_H - 68.0;
+    dl.rect(14.0, py - 12.0, rail_w - 28.0, 1.0, 0.0, theme::BORDER_HAIRLINE);
+    let (uname, usub, ucol) = if cfg.auth.is_signed_in() {
+        let login = if cfg.auth.user_login.is_empty() {
+            "Twitch"
+        } else {
+            &cfg.auth.user_login
+        };
+        (login, s.nav_following, avatar_color(login))
+    } else {
+        (s.auth_guest_label, s.auth_signin_hint, [48, 52, 66, 255])
+    };
+    dl.circle(38.0, py + 22.0, 17.0, ucol);
+    let initial = uname
+        .chars()
+        .next()
+        .unwrap_or('G')
+        .to_uppercase()
+        .to_string();
+    let iw = measure_text(&initial, 16.0, true);
+    dl.text(&initial, 38.0 - iw * 0.5, py + 13.0, 16.0, theme::WHITE, true);
+    if rail_w > 130.0 {
+        dl.text_clipped(uname, 64.0, py + 6.0, 15.0, theme::TEXT_PRIMARY, true, rail_w - 76.0);
+        dl.text_clipped(usub, 64.0, py + 26.0, 12.5, theme::ACCENT_LIGHT, false, rail_w - 76.0);
     }
 }
 
-fn render_stream_grid(
+fn render_header(dl: &mut DrawList, x: f32, y: f32, title: &str, badge_text: Option<&str>) {
+    dl.text(title, x, y, 26.0, theme::TEXT_PRIMARY, true);
+    if let Some(badge) = badge_text {
+        let tx = x + measure_text(title, 26.0, true) + 14.0;
+        let bw = (measure_text(badge, 14.0, true) + 22.0).max(38.0);
+        dl.rect(tx, y + 3.0, bw, 24.0, 12.0, theme::ACCENT_DIM);
+        dl.text(badge, tx + 11.0, y + 7.0, 14.0, theme::ACCENT_LIGHT, true);
+    }
+}
+
+fn render_home_screen(
     dl: &mut DrawList,
-    title: &str,
     streams: &[StreamInfo],
     x: f32,
     w: f32,
     state: &UiState,
     s: &rusttwitch_core::i18n::Strings,
 ) {
-    render_header(dl, x, title, Some(streams.len()));
-
     if streams.is_empty() {
+        render_header(dl, x, 24.0, s.section_top_live, None);
         let msg = state.loading_msg.as_deref().unwrap_or(s.empty_streams);
-        dl.text(msg, x, 100.0, 20.0, theme::TEXT_SECONDARY, false);
+        dl.text(msg, x, 92.0, 20.0, theme::TEXT_SECONDARY, false);
         return;
     }
 
+    let scroll = state.anim.scroll_y;
+    let hero_y = 22.0 - scroll;
+    let hero_h = 212.0;
+
+    // Featured Live Hero Banner (grid_idx == 0)
+    if hero_y + hero_h > 0.0 && hero_y < LOGICAL_H {
+        let hero = &streams[0];
+        let focused = state.focus == FocusZone::Content && state.grid_idx == 0;
+        dl.push_hit(x, hero_y, w, hero_h, HitTarget::StreamCard(0));
+        dl.shadow_rect(x, hero_y + 4.0, w, hero_h, 18.0, 18.0, [0, 0, 0, 130]);
+        if focused {
+            dl.focus_glow(x, hero_y, w, hero_h, 18.0);
+        }
+        dl.stroked_rect(
+            x,
+            hero_y,
+            w,
+            hero_h,
+            18.0,
+            theme::BG_SURFACE,
+            if focused { theme::ACCENT_LIGHT } else { theme::BORDER_HAIRLINE },
+            if focused { 2.6 } else { 1.0 },
+        );
+
+        // Right-side 16:9 live preview blended seamlessly into left info panel
+        let img_w = (w * 0.52).clamp(380.0, 560.0);
+        let img_x = x + w - img_w;
+        dl.rect(img_x, hero_y + 2.0, img_w - 2.0, hero_h - 4.0, 16.0, [24, 26, 36, 255]);
+        if !hero.preview_url.is_empty() {
+            dl.image(&hero.preview_url, img_x, hero_y + 2.0, img_w - 2.0, hero_h - 4.0, 16.0);
+        }
+        dl.horiz_gradient_rect(
+            img_x - 6.0,
+            hero_y + 1.0,
+            img_w * 0.58,
+            hero_h - 2.0,
+            0.0,
+            theme::BG_SURFACE,
+            [21, 23, 29, 0],
+        );
+
+        // Left metadata column
+        let info_w = (w - img_w + 70.0).max(340.0);
+        // LIVE + viewers pills
+        dl.rect(x + 26.0, hero_y + 22.0, 62.0, 24.0, 12.0, theme::LIVE_RED);
+        dl.text(s.live_badge, x + 37.0, hero_y + 26.0, 13.0, theme::WHITE, true);
+        let vtxt = format!("{} {}", format_viewers(hero.viewers), s.viewers_suffix);
+        let vw = measure_text(&vtxt, 13.0, true) + 20.0;
+        dl.rect(x + 96.0, hero_y + 22.0, vw, 24.0, 12.0, [34, 38, 48, 225]);
+        dl.text(&vtxt, x + 106.0, hero_y + 26.0, 13.0, theme::TEXT_PRIMARY, true);
+
+        // Streamer name + category
+        let hname = truncate_text(&hero.display_name, 26.0, true, info_w);
+        dl.text(&hname, x + 26.0, hero_y + 56.0, 26.0, theme::WHITE, true);
+        let hcat = truncate_text(&hero.category_name, 15.5, true, info_w);
+        dl.text(&hcat, x + 26.0, hero_y + 90.0, 15.5, theme::ACCENT_LIGHT, true);
+
+        // Stream title
+        let htitle = truncate_text(&hero.title, 15.0, false, info_w);
+        dl.text(&htitle, x + 26.0, hero_y + 116.0, 15.0, theme::TEXT_SECONDARY, false);
+
+        // Primary CTA pill button
+        let cta_w = measure_text(s.watch_live, 15.5, true) + 46.0;
+        dl.stroked_rect(
+            x + 26.0,
+            hero_y + 152.0,
+            cta_w,
+            40.0,
+            20.0,
+            if focused { theme::ACCENT } else { [46, 36, 74, 240] },
+            if focused { theme::ACCENT_LIGHT } else { theme::ACCENT },
+            1.5,
+        );
+        dl.icon(IconKind::Play, x + 42.0, hero_y + 163.0, 18.0, theme::WHITE);
+        dl.text(s.watch_live, x + 66.0, hero_y + 163.0, 15.5, theme::WHITE, true);
+    }
+
+    // Section heading + 4-column stream grid for streams[1..]
+    let sec_y = hero_y + hero_h + 24.0;
+    if sec_y > -40.0 && sec_y < LOGICAL_H {
+        let cnt = format!("{}", streams.len());
+        render_header(dl, x, sec_y, s.section_top_live, Some(&cnt));
+    }
+    if streams.len() > 1 {
+        render_stream_grid_cards(dl, &streams[1..], x, w, sec_y + 44.0, 1, state, s);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_stream_grid(
+    dl: &mut DrawList,
+    title: &str,
+    streams: &[StreamInfo],
+    x: f32,
+    w: f32,
+    base_y: f32,
+    idx_offset: usize,
+    state: &UiState,
+    s: &rusttwitch_core::i18n::Strings,
+) {
+    let cnt = format!("{}", streams.len());
+    render_header(dl, x, 24.0, title, Some(&cnt));
+    if streams.is_empty() {
+        let msg = state.loading_msg.as_deref().unwrap_or(s.empty_streams);
+        dl.text(msg, x, 94.0, 20.0, theme::TEXT_SECONDARY, false);
+        return;
+    }
+    render_stream_grid_cards(dl, streams, x, w, base_y, idx_offset, state, s);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_stream_grid_cards(
+    dl: &mut DrawList,
+    streams: &[StreamInfo],
+    x: f32,
+    w: f32,
+    base_y: f32,
+    idx_offset: usize,
+    state: &UiState,
+    s: &rusttwitch_core::i18n::Strings,
+) {
     let cols = 4usize;
     let gap = 18.0;
     let card_w = ((w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
     let thumb_h = (card_w * 9.0 / 16.0).floor();
-    let card_h = thumb_h + 74.0;
-    let base_y = 76.0 - state.anim.scroll_y;
+    let card_h = thumb_h + 76.0;
 
-    for (idx, st) in streams.iter().enumerate() {
-        let col = idx % cols;
-        let row = idx / cols;
+    for (local_idx, st) in streams.iter().enumerate() {
+        let idx = local_idx + idx_offset;
+        let col = local_idx % cols;
+        let row = local_idx / cols;
         let cx = x + col as f32 * (card_w + gap);
         let cy = base_y + row as f32 * (card_h + 18.0);
-        if cy + card_h < 60.0 || cy > LOGICAL_H {
+        if cy + card_h < -10.0 || cy > LOGICAL_H + 10.0 {
             continue;
         }
         dl.push_hit(cx, cy, card_w, card_h, HitTarget::StreamCard(idx));
@@ -779,44 +1033,201 @@ fn render_stream_grid(
         let rh = card_h + pop * 2.0;
 
         if focused {
+            dl.focus_glow(rx, ry, rw, rh, 14.0);
             dl.stroked_rect(
                 rx,
                 ry,
                 rw,
                 rh,
-                12.0,
+                14.0,
                 theme::BG_CARD_FOCUS,
                 theme::ACCENT_LIGHT,
-                3.0,
+                2.6,
             );
         } else {
-            dl.rect(rx, ry, rw, rh, 12.0, theme::BG_CARD);
+            dl.stroked_rect(
+                rx,
+                ry,
+                rw,
+                rh,
+                14.0,
+                theme::BG_CARD,
+                theme::BORDER_HAIRLINE,
+                1.0,
+            );
         }
 
-        // Thumbnail background + image
-        dl.rect(cx + 4.0, cy + 4.0, card_w - 8.0, thumb_h - 4.0, 8.0, [28, 28, 34, 255]);
+        // Rounded 16:9 thumbnail
+        let tx = cx + 5.0;
+        let ty = cy + 5.0;
+        let tw = card_w - 10.0;
+        let th = thumb_h - 5.0;
+        dl.rect(tx, ty, tw, th, 10.0, [20, 22, 30, 255]);
         if !st.preview_url.is_empty() {
-            dl.image(&st.preview_url, cx + 4.0, cy + 4.0, card_w - 8.0, thumb_h - 4.0, 8.0);
+            dl.image(&st.preview_url, tx, ty, tw, th, 10.0);
         }
 
         // LIVE pill top-left
-        dl.rect(cx + 12.0, cy + 12.0, 54.0, 20.0, 5.0, theme::LIVE_RED);
-        dl.text(s.live_badge, cx + 19.0, cy + 15.0, 12.0, theme::WHITE, true);
+        dl.rect(tx + 8.0, ty + 8.0, 52.0, 20.0, 6.0, theme::LIVE_RED);
+        dl.text(s.live_badge, tx + 15.0, ty + 11.0, 11.5, theme::WHITE, true);
 
-        // Viewers pill bottom-left of thumb
+        // Frosted viewers pill bottom-left of thumb
         let viewers_txt = format!("{} {}", format_viewers(st.viewers), s.viewers_suffix);
-        let vw = measure_text(&viewers_txt, 12.0, true) + 14.0;
-        dl.rect(cx + 12.0, cy + thumb_h - 28.0, vw, 20.0, 5.0, [14, 14, 16, 205]);
-        dl.text(&viewers_txt, cx + 19.0, cy + thumb_h - 25.0, 12.0, theme::WHITE, true);
+        let vw = measure_text(&viewers_txt, 11.5, true) + 14.0;
+        dl.rect(tx + 8.0, ty + th - 26.0, vw, 19.0, 6.0, [11, 12, 16, 215]);
+        dl.text(&viewers_txt, tx + 15.0, ty + th - 23.0, 11.5, theme::WHITE, true);
 
-        // Card text metadata
-        let title_str = truncate_text(&st.title, 15.0, true, card_w - 20.0);
-        dl.text(&title_str, cx + 10.0, cy + thumb_h + 8.0, 15.0, theme::TEXT_PRIMARY, true);
-        let name_str = truncate_text(&st.display_name, 14.0, false, card_w - 20.0);
-        dl.text(&name_str, cx + 10.0, cy + thumb_h + 29.0, 14.0, theme::ACCENT_LIGHT, false);
-        let cat_str = truncate_text(&st.category_name, 13.0, false, card_w - 20.0);
-        dl.text(&cat_str, cx + 10.0, cy + thumb_h + 48.0, 13.0, theme::TEXT_SECONDARY, false);
+        // Circular channel avatar (or colored initial disc) + 3-line metadata
+        let av_cx = cx + 25.0;
+        let av_cy = cy + thumb_h + 34.0;
+        dl.circle(av_cx, av_cy, 16.0, avatar_color(&st.login));
+        let init_ch = st
+            .display_name
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_uppercase()
+            .to_string();
+        let iw = measure_text(&init_ch, 15.0, true);
+        dl.text(&init_ch, av_cx - iw * 0.5, av_cy - 8.0, 15.0, theme::WHITE, true);
+        if !st.avatar_url.is_empty() {
+            dl.image(&st.avatar_url, av_cx - 16.0, av_cy - 16.0, 32.0, 32.0, 16.0);
+        }
+
+        let meta_x = cx + 49.0;
+        let meta_w = card_w - 58.0;
+        let title_str = truncate_text(&st.title, 14.5, true, meta_w);
+        dl.text(&title_str, meta_x, cy + thumb_h + 10.0, 14.5, theme::TEXT_PRIMARY, true);
+        let name_str = truncate_text(&st.display_name, 13.5, true, meta_w);
+        dl.text(&name_str, meta_x, cy + thumb_h + 30.0, 13.5, theme::ACCENT_LIGHT, true);
+        let cat_str = truncate_text(&st.category_name, 12.5, false, meta_w);
+        dl.text(&cat_str, meta_x, cy + thumb_h + 49.0, 12.5, theme::TEXT_SECONDARY, false);
     }
+}
+
+fn render_following_screen(
+    dl: &mut DrawList,
+    x: f32,
+    w: f32,
+    state: &UiState,
+    cfg: &AppConfig,
+    s: &rusttwitch_core::i18n::Strings,
+) {
+    if cfg.auth.is_signed_in() {
+        let badge = if cfg.auth.user_login.is_empty() {
+            format!("{}", state.following_streams.len())
+        } else {
+            format!("@{} • {}", cfg.auth.user_login, state.following_streams.len())
+        };
+        render_header(dl, x, 24.0, s.section_following, Some(&badge));
+        if state.following_streams.is_empty() {
+            let msg = state.loading_msg.as_deref().unwrap_or(s.following_empty_live);
+            dl.stroked_rect(x, 96.0, w.min(720.0), 96.0, 16.0, theme::BG_SURFACE, theme::BORDER_HAIRLINE, 1.0);
+            dl.text_clipped(msg, x + 26.0, 134.0, 18.0, theme::TEXT_SECONDARY, false, 668.0);
+        } else {
+            render_stream_grid_cards(
+                dl,
+                &state.following_streams,
+                x,
+                w,
+                76.0 - state.anim.scroll_y,
+                0,
+                state,
+                s,
+            );
+        }
+        return;
+    }
+
+    // Spotifast-style TV Sign-In Hero Card with real scannable QR code & 8-char code
+    render_header(dl, x, 24.0, s.section_following, None);
+    let card_w = w.min(900.0);
+    let card_h = 420.0;
+    let cx = x + (w - card_w) * 0.5;
+    let cy = 112.0;
+
+    dl.shadow_rect(cx, cy + 6.0, card_w, card_h, 20.0, 22.0, [0, 0, 0, 150]);
+    dl.stroked_rect(cx, cy, card_w, card_h, 20.0, theme::BG_SURFACE, theme::BORDER_HAIRLINE, 1.2);
+
+    let left_w = card_w * 0.58;
+    dl.icon(IconKind::TwitchLogo, cx + 34.0, cy + 32.0, 34.0, theme::ACCENT_LIGHT);
+    dl.text(s.auth_title, cx + 80.0, cy + 35.0, 24.0, theme::WHITE, true);
+    dl.text_clipped(s.auth_subtitle, cx + 34.0, cy + 78.0, 15.5, theme::TEXT_SECONDARY, false, left_w - 40.0);
+
+    dl.text_clipped(s.auth_step_1, cx + 34.0, cy + 122.0, 14.5, theme::TEXT_PRIMARY, false, left_w - 40.0);
+    dl.text_clipped(s.auth_step_2, cx + 34.0, cy + 150.0, 14.5, theme::TEXT_PRIMARY, false, left_w - 40.0);
+    dl.text_clipped(s.auth_step_3, cx + 34.0, cy + 178.0, 14.5, theme::TEXT_PRIMARY, false, left_w - 40.0);
+
+    // Device code display or Start button
+    let btn_y = cy + 236.0;
+    if let Some(dev) = &state.auth_device {
+        dl.text(s.auth_code_label, cx + 34.0, btn_y - 12.0, 12.0, theme::TEXT_MUTED, true);
+        let spaced: String = dev
+            .user_code
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                if i == 4 {
+                    format!(" - {c}")
+                } else {
+                    format!("{c} ")
+                }
+            })
+            .collect();
+        dl.stroked_rect(
+            cx + 34.0,
+            btn_y + 10.0,
+            340.0,
+            64.0,
+            14.0,
+            theme::BG_CARD,
+            theme::ACCENT,
+            2.0,
+        );
+        dl.text(spaced.trim(), cx + 56.0, btn_y + 28.0, 28.0, theme::ACCENT_LIGHT, true);
+        let st_txt = if !state.auth_status_text.is_empty() {
+            &state.auth_status_text
+        } else {
+            s.auth_waiting
+        };
+        dl.text_clipped(st_txt, cx + 34.0, btn_y + 92.0, 14.5, theme::TEXT_SECONDARY, false, left_w - 40.0);
+    }
+
+    let focused = state.focus == FocusZone::Content;
+    let action_y = if state.auth_device.is_some() { cy + 356.0 } else { cy + 250.0 };
+    let btn_w = 270.0;
+    dl.push_hit(cx + 34.0, action_y, btn_w, 46.0, HitTarget::AuthAction);
+    if focused {
+        dl.focus_glow(cx + 34.0, action_y, btn_w, 46.0, 23.0);
+    }
+    dl.stroked_rect(
+        cx + 34.0,
+        action_y,
+        btn_w,
+        46.0,
+        23.0,
+        if focused { theme::ACCENT } else { [46, 36, 74, 240] },
+        if focused { theme::ACCENT_LIGHT } else { theme::ACCENT },
+        2.0,
+    );
+    let label = if state.auth_waiting { s.btn_refresh } else { s.auth_btn_start };
+    let lw = measure_text(label, 16.0, true);
+    dl.text(label, cx + 34.0 + (btn_w - lw) * 0.5, action_y + 13.0, 16.0, theme::WHITE, true);
+
+    // Right column: crisp scannable QR code + activation URL
+    let qr_url = state
+        .auth_device
+        .as_ref()
+        .map(|d| d.verification_uri.as_str())
+        .unwrap_or("https://www.twitch.tv/activate");
+    let qr_size = 228.0;
+    let qr_x = cx + card_w - qr_size - 56.0;
+    let qr_y = cy + 68.0;
+    dl.shadow_rect(qr_x, qr_y + 4.0, qr_size, qr_size, 16.0, 16.0, [0, 0, 0, 120]);
+    dl.qr_code(qr_url, qr_x, qr_y, qr_size);
+    let short_url = "twitch.tv/activate";
+    let uw = measure_text(short_url, 16.0, true);
+    dl.text(short_url, qr_x + (qr_size - uw) * 0.5, qr_y + qr_size + 18.0, 16.0, theme::ACCENT_LIGHT, true);
 }
 
 fn render_categories_grid(
@@ -826,18 +1237,19 @@ fn render_categories_grid(
     state: &UiState,
     s: &rusttwitch_core::i18n::Strings,
 ) {
-    render_header(dl, x, s.section_categories, Some(state.categories.len()));
+    let cnt = format!("{}", state.categories.len());
+    render_header(dl, x, 24.0, s.section_categories, Some(&cnt));
     if state.categories.is_empty() {
         let msg = state.loading_msg.as_deref().unwrap_or(s.loading);
-        dl.text(msg, x, 100.0, 20.0, theme::TEXT_SECONDARY, false);
+        dl.text(msg, x, 94.0, 20.0, theme::TEXT_SECONDARY, false);
         return;
     }
 
     let cols = 5usize;
     let gap = 18.0;
     let card_w = ((w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-    let art_h = (card_w * 1.22).floor().min(200.0);
-    let card_h = art_h + 56.0;
+    let art_h = (card_w * 1.24).floor().min(204.0);
+    let card_h = art_h + 58.0;
     let base_y = 76.0 - state.anim.scroll_y;
 
     for (idx, cat) in state.categories.iter().enumerate() {
@@ -845,24 +1257,25 @@ fn render_categories_grid(
         let row = idx / cols;
         let cx = x + col as f32 * (card_w + gap);
         let cy = base_y + row as f32 * (card_h + 16.0);
-        if cy + card_h < 60.0 || cy > LOGICAL_H {
+        if cy + card_h < -10.0 || cy > LOGICAL_H + 10.0 {
             continue;
         }
         dl.push_hit(cx, cy, card_w, card_h, HitTarget::CategoryCard(idx));
         let focused = state.focus == FocusZone::Content && state.grid_idx == idx;
         if focused {
-            dl.stroked_rect(cx - 2.0, cy - 2.0, card_w + 4.0, card_h + 4.0, 12.0, theme::BG_CARD_FOCUS, theme::ACCENT_LIGHT, 3.0);
+            dl.focus_glow(cx - 2.0, cy - 2.0, card_w + 4.0, card_h + 4.0, 14.0);
+            dl.stroked_rect(cx - 2.0, cy - 2.0, card_w + 4.0, card_h + 4.0, 14.0, theme::BG_CARD_FOCUS, theme::ACCENT_LIGHT, 2.6);
         } else {
-            dl.rect(cx, cy, card_w, card_h, 12.0, theme::BG_CARD);
+            dl.stroked_rect(cx, cy, card_w, card_h, 14.0, theme::BG_CARD, theme::BORDER_HAIRLINE, 1.0);
         }
-        dl.rect(cx + 4.0, cy + 4.0, card_w - 8.0, art_h - 4.0, 8.0, [28, 28, 34, 255]);
+        dl.rect(cx + 5.0, cy + 5.0, card_w - 10.0, art_h - 5.0, 10.0, [20, 22, 30, 255]);
         if !cat.box_art_url.is_empty() {
-            dl.image(&cat.box_art_url, cx + 4.0, cy + 4.0, card_w - 8.0, art_h - 4.0, 8.0);
+            dl.image(&cat.box_art_url, cx + 5.0, cy + 5.0, card_w - 10.0, art_h - 5.0, 10.0);
         }
-        let cname = truncate_text(&cat.display_name, 15.0, true, card_w - 18.0);
-        dl.text(&cname, cx + 9.0, cy + art_h + 8.0, 15.0, theme::TEXT_PRIMARY, true);
+        let cname = truncate_text(&cat.display_name, 14.5, true, card_w - 20.0);
+        dl.text(&cname, cx + 10.0, cy + art_h + 9.0, 14.5, theme::TEXT_PRIMARY, true);
         let vtxt = format!("{} {}", format_viewers(cat.viewers), s.viewers_suffix);
-        dl.text(&vtxt, cx + 9.0, cy + art_h + 30.0, 13.0, theme::TEXT_SECONDARY, false);
+        dl.text(&vtxt, cx + 10.0, cy + art_h + 31.0, 12.5, theme::TEXT_SECONDARY, false);
     }
 }
 
@@ -873,7 +1286,8 @@ fn render_search_screen(
     state: &UiState,
     s: &rusttwitch_core::i18n::Strings,
 ) {
-    render_header(dl, x, s.section_search, Some(state.search_results.len()));
+    let scnt = format!("{}", state.search_results.len());
+    render_header(dl, x, 24.0, s.section_search, Some(&scnt));
 
     // Query box
     dl.stroked_rect(x, 72.0, w, 46.0, 10.0, theme::BG_CARD, theme::ACCENT, 2.0);
@@ -988,7 +1402,7 @@ fn render_settings_screen(
     cfg: &AppConfig,
     s: &rusttwitch_core::i18n::Strings,
 ) {
-    render_header(dl, x, s.section_settings, None);
+    render_header(dl, x, 24.0, s.section_settings, None);
 
     let acc_val = if cfg.auth.is_signed_in() {
         cfg.auth.user_login.clone()
@@ -1018,25 +1432,41 @@ fn render_settings_screen(
     let row_w = w.min(860.0);
     let base_y = 82.0 - state.anim.scroll_y;
     for (idx, (label, val)) in rows.iter().enumerate() {
-        let ry = base_y + idx as f32 * 60.0;
-        if ry < 76.0 || ry + 52.0 > LOGICAL_H - 42.0 {
+        let ry = base_y + idx as f32 * 58.0;
+        if ry < 76.0 || ry + 50.0 > LOGICAL_H - 18.0 {
             continue;
         }
-        dl.push_hit(x, ry, row_w, 52.0, HitTarget::SettingsRow(idx));
+        dl.push_hit(x, ry, row_w, 50.0, HitTarget::SettingsRow(idx));
         let focused = state.focus == FocusZone::Content && state.settings_idx == idx;
+        if focused {
+            dl.focus_glow(x, ry, row_w, 50.0, 12.0);
+        }
         dl.stroked_rect(
             x,
             ry,
             row_w,
-            52.0,
-            11.0,
+            50.0,
+            12.0,
             if focused { theme::BG_CARD_FOCUS } else { theme::BG_CARD },
-            if focused { theme::ACCENT_LIGHT } else { theme::BORDER_SUBTLE },
-            if focused { 2.5 } else { 1.0 },
+            if focused { theme::ACCENT_LIGHT } else { theme::BORDER_HAIRLINE },
+            if focused { 2.4 } else { 1.0 },
         );
-        dl.text(*label, x + 22.0, ry + 15.0, 17.0, theme::TEXT_PRIMARY, true);
-        let vw = measure_text(val, 16.0, true);
-        dl.text(val, x + row_w - vw - 22.0, ry + 16.0, 16.0, theme::ACCENT_LIGHT, true);
+        dl.text(*label, x + 22.0, ry + 15.0, 16.5, theme::TEXT_PRIMARY, true);
+        let is_on = val == s.on;
+        let is_off = val == s.off;
+        let vw = measure_text(val, 14.5, true);
+        let pill_w = (vw + 26.0).max(58.0);
+        let pill_x = x + row_w - pill_w - 18.0;
+        let pill_bg = if is_on {
+            theme::ACCENT
+        } else if is_off {
+            [42, 46, 58, 255]
+        } else {
+            theme::ACCENT_DIM
+        };
+        let pill_fg = if is_on { theme::WHITE } else if is_off { theme::TEXT_SECONDARY } else { theme::ACCENT_LIGHT };
+        dl.rect(pill_x, ry + 10.0, pill_w, 30.0, 15.0, pill_bg);
+        dl.text(val, pill_x + (pill_w - vw) * 0.5, ry + 17.0, 14.5, pill_fg, true);
     }
 }
 

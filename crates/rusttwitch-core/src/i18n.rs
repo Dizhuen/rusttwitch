@@ -79,6 +79,19 @@ pub struct Strings {
     pub on: &'static str,
     pub off: &'static str,
     pub hint_remote: &'static str,
+    pub watch_live: &'static str,
+    pub auth_title: &'static str,
+    pub auth_subtitle: &'static str,
+    pub auth_step_1: &'static str,
+    pub auth_step_2: &'static str,
+    pub auth_step_3: &'static str,
+    pub auth_btn_start: &'static str,
+    pub auth_btn_signout: &'static str,
+    pub auth_waiting: &'static str,
+    pub auth_code_label: &'static str,
+    pub auth_guest_label: &'static str,
+    pub auth_signin_hint: &'static str,
+    pub following_empty_live: &'static str,
 }
 
 pub const RU: Strings = Strings {
@@ -137,6 +150,19 @@ pub const RU: Strings = Strings {
     on: "Вкл",
     off: "Выкл",
     hint_remote: "OK — выбрать  •  Назад — вернуться  •  Синяя — чат  •  Красная — качество",
+    watch_live: "Смотреть эфир",
+    auth_title: "Вход в аккаунт Twitch",
+    auth_subtitle: "Авторизуйтесь, чтобы видеть отслеживаемые каналы в эфире",
+    auth_step_1: "1. Отсканируйте QR-код телефоном или откройте twitch.tv/activate",
+    auth_step_2: "2. Введите 8-значный код активации ниже",
+    auth_step_3: "3. Подтвердите вход — каналы появятся автоматически",
+    auth_btn_start: "Получить код входа",
+    auth_btn_signout: "Выйти из аккаунта",
+    auth_waiting: "Ожидание подтверждения на телефоне...",
+    auth_code_label: "КОД АКТИВАЦИИ",
+    auth_guest_label: "Гость",
+    auth_signin_hint: "Войти",
+    following_empty_live: "Сейчас никто из отслеживаемых каналов не в эфире",
 };
 
 pub const EN: Strings = Strings {
@@ -195,6 +221,19 @@ pub const EN: Strings = Strings {
     on: "On",
     off: "Off",
     hint_remote: "OK — Select  •  Back — Return  •  Blue — Chat  •  Red — Quality",
+    watch_live: "Watch Live",
+    auth_title: "Sign in to Twitch",
+    auth_subtitle: "Connect your account to watch your followed channels live",
+    auth_step_1: "1. Scan the QR code with your phone or visit twitch.tv/activate",
+    auth_step_2: "2. Enter the 8-character activation code below",
+    auth_step_3: "3. Approve sign-in — your live channels appear automatically",
+    auth_btn_start: "Get Sign-In Code",
+    auth_btn_signout: "Sign Out",
+    auth_waiting: "Waiting for approval on your phone...",
+    auth_code_label: "ACTIVATION CODE",
+    auth_guest_label: "Guest",
+    auth_signin_hint: "Sign In",
+    following_empty_live: "None of your followed channels are live right now",
 };
 
 pub fn strings(lang: Language) -> &'static Strings {

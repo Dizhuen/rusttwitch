@@ -419,6 +419,10 @@ struct BatchVert {
     u: f32,
     v: f32,
     col: [u8; 4],
+    stroke: [u8; 4],
+    params: [f32; 4],
+    lx: f32,
+    ly: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -426,6 +430,8 @@ enum ProgKind {
     Solid,
     Alpha,
     Rgba,
+    Sdf,
+    RoundedTex,
 }
 
 struct DrawRun {
@@ -493,6 +499,8 @@ pub struct Gles2Renderer {
     solid_prog: c_uint,
     alpha_prog: c_uint,
     rgba_prog: c_uint,
+    sdf_prog: c_uint,
+    rounded_tex_prog: c_uint,
     vbos: [c_uint; 2],
     vbo_idx: usize,
     font_tex: c_uint,
@@ -508,20 +516,102 @@ const VS_SRC: &str = "\
 attribute vec2 a_pos;
 attribute vec2 a_uv;
 attribute vec4 a_col;
+attribute vec4 a_stroke;
+attribute vec4 a_params;
+attribute vec2 a_local;
 varying vec2 v_uv;
 varying vec4 v_col;
+varying vec4 v_stroke;
+varying vec4 v_params;
+varying vec2 v_local;
 void main() {
     gl_Position = vec4(a_pos, 0.0, 1.0);
     v_uv = a_uv;
     v_col = a_col;
+    v_stroke = a_stroke;
+    v_params = a_params;
+    v_local = a_local;
 }
 ";
 
 const FS_SOLID: &str = "\
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
 varying vec4 v_col;
+float ign(vec2 n) {
+    return fract(52.9829189 * fract(0.06711056 * n.x + 0.00583715 * n.y));
+}
 void main() {
-    gl_FragColor = v_col;
+    float n = (ign(gl_FragCoord.xy) - 0.5) * 0.95 / 255.0;
+    gl_FragColor = vec4(v_col.rgb + vec3(n), v_col.a);
+}
+";
+
+const FS_SDF: &str = "\
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+varying vec4 v_col;
+varying vec4 v_stroke;
+varying vec4 v_params;
+varying vec2 v_local;
+float sd_rbox(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + vec2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+float ign(vec2 n) {
+    return fract(52.9829189 * fract(0.06711056 * n.x + 0.00583715 * n.y));
+}
+void main() {
+    vec2 b = v_params.xy;
+    float r = min(v_params.z, min(b.x, b.y));
+    float sw = v_params.w;
+    float d = sd_rbox(v_local, b, r);
+    if (sw < 0.0) {
+        float blur = -sw;
+        float a = 1.0 - smoothstep(-1.0, blur, d);
+        gl_FragColor = vec4(v_col.rgb, v_col.a * a * a);
+    } else {
+        float fill_a = 1.0 - smoothstep(-0.75, 0.75, d);
+        vec4 col = vec4(v_col.rgb, v_col.a * fill_a);
+        if (sw > 0.0) {
+            float ring = smoothstep(-sw - 0.75, -sw + 0.75, d) * fill_a;
+            col = mix(col, vec4(v_stroke.rgb, v_stroke.a * fill_a), ring * v_stroke.a);
+        }
+        float n = (ign(gl_FragCoord.xy) - 0.5) * 0.95 / 255.0;
+        col.rgb += vec3(n);
+        gl_FragColor = col;
+    }
+}
+";
+
+const FS_ROUNDED_TEX: &str = "\
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+varying vec4 v_col;
+varying vec4 v_params;
+varying vec2 v_local;
+float sd_rbox(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + vec2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+void main() {
+    vec2 b = v_params.xy;
+    float r = min(v_params.z, min(b.x, b.y));
+    float d = sd_rbox(v_local, b, r);
+    float mask = 1.0 - smoothstep(-0.75, 0.75, d);
+    vec4 tex = texture2D(u_tex, v_uv) * v_col;
+    gl_FragColor = vec4(tex.rgb, tex.a * mask);
 }
 ";
 
@@ -604,6 +694,8 @@ impl Gles2Renderer {
         let solid_prog = compile_program(&gl, VS_SRC, FS_SOLID);
         let alpha_prog = compile_program(&gl, VS_SRC, FS_ALPHA);
         let rgba_prog = compile_program(&gl, VS_SRC, FS_RGBA);
+        let sdf_prog = compile_program(&gl, VS_SRC, FS_SDF);
+        let rounded_tex_prog = compile_program(&gl, VS_SRC, FS_ROUNDED_TEX);
 
         let mut vbos = [0u32; 2];
         unsafe {
@@ -625,6 +717,8 @@ impl Gles2Renderer {
             solid_prog,
             alpha_prog,
             rgba_prog,
+            sdf_prog,
+            rounded_tex_prog,
             vbos,
             vbo_idx: 0,
             font_tex,
@@ -701,20 +795,30 @@ impl Gles2Renderer {
                     y,
                     w,
                     h,
+                    radius,
                     fill,
                     stroke,
                     stroke_w,
-                    ..
                 } => {
-                    if fill[3] > 0 {
-                        self.push_quad(ProgKind::Solid, 0, *x, *y, *w, *h, 0.0, 0.0, 1.0, 1.0, *fill, *fill);
+                    if *radius <= 0.5 && *stroke_w <= 0.0 {
+                        if fill[3] > 0 {
+                            self.push_quad(ProgKind::Solid, 0, *x, *y, *w, *h, 0.0, 0.0, 1.0, 1.0, *fill, *fill);
+                        }
+                    } else {
+                        self.push_sdf_quad(*x, *y, *w, *h, *radius, *fill, *stroke, *stroke_w, 0.0);
                     }
-                    if *stroke_w > 0.0 && stroke[3] > 0 {
-                        let sw = *stroke_w;
-                        self.push_quad(ProgKind::Solid, 0, *x, *y, *w, sw, 0.0, 0.0, 1.0, 1.0, *stroke, *stroke);
-                        self.push_quad(ProgKind::Solid, 0, *x, *y + *h - sw, *w, sw, 0.0, 0.0, 1.0, 1.0, *stroke, *stroke);
-                        self.push_quad(ProgKind::Solid, 0, *x, *y, sw, *h, 0.0, 0.0, 1.0, 1.0, *stroke, *stroke);
-                        self.push_quad(ProgKind::Solid, 0, *x + *w - sw, *y, sw, *h, 0.0, 0.0, 1.0, 1.0, *stroke, *stroke);
+                }
+                DrawCmd::ShadowRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    radius,
+                    blur,
+                    color,
+                } => {
+                    if color[3] > 0 && *blur > 0.5 {
+                        self.push_sdf_quad(*x, *y, *w, *h, *radius, *color, [0, 0, 0, 0], -(*blur), *blur);
                     }
                 }
                 DrawCmd::GradientRect {
@@ -728,21 +832,19 @@ impl Gles2Renderer {
                 } => {
                     self.push_quad(ProgKind::Solid, 0, *x, *y, *w, *h, 0.0, 0.0, 1.0, 1.0, *top, *bot);
                 }
+                DrawCmd::HorizGradientRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    left,
+                    right,
+                    ..
+                } => {
+                    self.push_horiz_quad(*x, *y, *w, *h, *left, *right);
+                }
                 DrawCmd::Circle { cx, cy, r, color } => {
-                    self.push_quad(
-                        ProgKind::Solid,
-                        0,
-                        *cx - *r,
-                        *cy - *r,
-                        *r * 2.0,
-                        *r * 2.0,
-                        0.0,
-                        0.0,
-                        1.0,
-                        1.0,
-                        *color,
-                        *color,
-                    );
+                    self.push_sdf_quad(*cx - *r, *cy - *r, *r * 2.0, *r * 2.0, *r, *color, [0, 0, 0, 0], 0.0, 0.0);
                 }
                 DrawCmd::Icon {
                     kind,
@@ -773,8 +875,8 @@ impl Gles2Renderer {
                     y,
                     w,
                     h,
+                    radius,
                     tint,
-                    ..
                 } => {
                     let tex = if key == "__video_frame__" {
                         self.video_tex
@@ -782,7 +884,11 @@ impl Gles2Renderer {
                         self.thumbs.get(&key.clone()).copied().unwrap_or(0)
                     };
                     if tex != 0 {
-                        self.push_quad(ProgKind::Rgba, tex, *x, *y, *w, *h, 0.0, 0.0, 1.0, 1.0, *tint, *tint);
+                        if *radius > 0.5 {
+                            self.push_rounded_tex_quad(tex, *x, *y, *w, *h, *radius, *tint);
+                        } else {
+                            self.push_quad(ProgKind::Rgba, tex, *x, *y, *w, *h, 0.0, 0.0, 1.0, 1.0, *tint, *tint);
+                        }
                     }
                 }
                 DrawCmd::Text {
@@ -871,9 +977,15 @@ impl Gles2Renderer {
             (self.gl.enable_vertex_attrib)(0);
             (self.gl.enable_vertex_attrib)(1);
             (self.gl.enable_vertex_attrib)(2);
+            (self.gl.enable_vertex_attrib)(3);
+            (self.gl.enable_vertex_attrib)(4);
+            (self.gl.enable_vertex_attrib)(5);
             (self.gl.vertex_attrib_ptr)(0, 2, GL_FLOAT, 0, stride, ptr::null());
             (self.gl.vertex_attrib_ptr)(1, 2, GL_FLOAT, 0, stride, 8 as *const c_void);
             (self.gl.vertex_attrib_ptr)(2, 4, GL_UNSIGNED_BYTE, 1, stride, 16 as *const c_void);
+            (self.gl.vertex_attrib_ptr)(3, 4, GL_UNSIGNED_BYTE, 1, stride, 20 as *const c_void);
+            (self.gl.vertex_attrib_ptr)(4, 4, GL_FLOAT, 0, stride, 24 as *const c_void);
+            (self.gl.vertex_attrib_ptr)(5, 2, GL_FLOAT, 0, stride, 40 as *const c_void);
             (self.gl.active_texture)(GL_TEXTURE0);
 
             let mut active_prog = None;
@@ -884,6 +996,8 @@ impl Gles2Renderer {
                         ProgKind::Solid => self.solid_prog,
                         ProgKind::Alpha => self.alpha_prog,
                         ProgKind::Rgba => self.rgba_prog,
+                        ProgKind::Sdf => self.sdf_prog,
+                        ProgKind::RoundedTex => self.rounded_tex_prog,
                     };
                     (self.gl.use_program)(p);
                     active_prog = Some(run.prog);
@@ -946,17 +1060,116 @@ impl Gles2Renderer {
         let x1 = ((x + w) / LOGICAL_W) * 2.0 - 1.0;
         let y1 = 1.0 - ((y + h) / LOGICAL_H) * 2.0;
 
+        let z = [0u8; 4];
+        let p = [0.0f32; 4];
         let first = self.verts.len() as c_int;
-        self.verts.push(BatchVert { x: x0, y: y0, u: u0, v: v0, col: top });
-        self.verts.push(BatchVert { x: x1, y: y0, u: u1, v: v0, col: top });
-        self.verts.push(BatchVert { x: x1, y: y1, u: u1, v: v1, col: bot });
-        self.verts.push(BatchVert { x: x0, y: y0, u: u0, v: v0, col: top });
-        self.verts.push(BatchVert { x: x1, y: y1, u: u1, v: v1, col: bot });
-        self.verts.push(BatchVert { x: x0, y: y1, u: u0, v: v1, col: bot });
+        self.verts.push(BatchVert { x: x0, y: y0, u: u0, v: v0, col: top, stroke: z, params: p, lx: 0.0, ly: 0.0 });
+        self.verts.push(BatchVert { x: x1, y: y0, u: u1, v: v0, col: top, stroke: z, params: p, lx: 0.0, ly: 0.0 });
+        self.verts.push(BatchVert { x: x1, y: y1, u: u1, v: v1, col: bot, stroke: z, params: p, lx: 0.0, ly: 0.0 });
+        self.verts.push(BatchVert { x: x0, y: y0, u: u0, v: v0, col: top, stroke: z, params: p, lx: 0.0, ly: 0.0 });
+        self.verts.push(BatchVert { x: x1, y: y1, u: u1, v: v1, col: bot, stroke: z, params: p, lx: 0.0, ly: 0.0 });
+        self.verts.push(BatchVert { x: x0, y: y1, u: u0, v: v1, col: bot, stroke: z, params: p, lx: 0.0, ly: 0.0 });
+        self.append_run(prog, tex, first, 6);
+    }
 
+    fn push_horiz_quad(&mut self, x: f32, y: f32, w: f32, h: f32, left: Color, right: Color) {
+        if w <= 0.0 || h <= 0.0 || x + w < 0.0 || x > LOGICAL_W || y + h < 0.0 || y > LOGICAL_H {
+            return;
+        }
+        let x0 = (x / LOGICAL_W) * 2.0 - 1.0;
+        let y0 = 1.0 - (y / LOGICAL_H) * 2.0;
+        let x1 = ((x + w) / LOGICAL_W) * 2.0 - 1.0;
+        let y1 = 1.0 - ((y + h) / LOGICAL_H) * 2.0;
+        let z = [0u8; 4];
+        let p = [0.0f32; 4];
+        let first = self.verts.len() as c_int;
+        self.verts.push(BatchVert { x: x0, y: y0, u: 0.0, v: 0.0, col: left, stroke: z, params: p, lx: 0.0, ly: 0.0 });
+        self.verts.push(BatchVert { x: x1, y: y0, u: 1.0, v: 0.0, col: right, stroke: z, params: p, lx: 0.0, ly: 0.0 });
+        self.verts.push(BatchVert { x: x1, y: y1, u: 1.0, v: 1.0, col: right, stroke: z, params: p, lx: 0.0, ly: 0.0 });
+        self.verts.push(BatchVert { x: x0, y: y0, u: 0.0, v: 0.0, col: left, stroke: z, params: p, lx: 0.0, ly: 0.0 });
+        self.verts.push(BatchVert { x: x1, y: y1, u: 1.0, v: 1.0, col: right, stroke: z, params: p, lx: 0.0, ly: 0.0 });
+        self.verts.push(BatchVert { x: x0, y: y1, u: 0.0, v: 1.0, col: left, stroke: z, params: p, lx: 0.0, ly: 0.0 });
+        self.append_run(ProgKind::Solid, 0, first, 6);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_sdf_quad(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        fill: Color,
+        stroke: Color,
+        sw_or_neg_blur: f32,
+        pad: f32,
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let qx = x - pad;
+        let qy = y - pad;
+        let qw = w + pad * 2.0;
+        let qh = h + pad * 2.0;
+        if qx + qw < 0.0 || qx > LOGICAL_W || qy + qh < 0.0 || qy > LOGICAL_H {
+            return;
+        }
+        let x0 = (qx / LOGICAL_W) * 2.0 - 1.0;
+        let y0 = 1.0 - (qy / LOGICAL_H) * 2.0;
+        let x1 = ((qx + qw) / LOGICAL_W) * 2.0 - 1.0;
+        let y1 = 1.0 - ((qy + qh) / LOGICAL_H) * 2.0;
+        let hw = w * 0.5;
+        let hh = h * 0.5;
+        let lhw = hw + pad;
+        let lhh = hh + pad;
+        let params = [hw, hh, radius.max(0.0), sw_or_neg_blur];
+        let first = self.verts.len() as c_int;
+        self.verts.push(BatchVert { x: x0, y: y0, u: 0.0, v: 0.0, col: fill, stroke, params, lx: -lhw, ly: -lhh });
+        self.verts.push(BatchVert { x: x1, y: y0, u: 1.0, v: 0.0, col: fill, stroke, params, lx: lhw, ly: -lhh });
+        self.verts.push(BatchVert { x: x1, y: y1, u: 1.0, v: 1.0, col: fill, stroke, params, lx: lhw, ly: lhh });
+        self.verts.push(BatchVert { x: x0, y: y0, u: 0.0, v: 0.0, col: fill, stroke, params, lx: -lhw, ly: -lhh });
+        self.verts.push(BatchVert { x: x1, y: y1, u: 1.0, v: 1.0, col: fill, stroke, params, lx: lhw, ly: lhh });
+        self.verts.push(BatchVert { x: x0, y: y1, u: 0.0, v: 1.0, col: fill, stroke, params, lx: -lhw, ly: lhh });
+        self.append_run(ProgKind::Sdf, 0, first, 6);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_rounded_tex_quad(
+        &mut self,
+        tex: c_uint,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        tint: Color,
+    ) {
+        if w <= 0.0 || h <= 0.0 || x + w < 0.0 || x > LOGICAL_W || y + h < 0.0 || y > LOGICAL_H {
+            return;
+        }
+        let x0 = (x / LOGICAL_W) * 2.0 - 1.0;
+        let y0 = 1.0 - (y / LOGICAL_H) * 2.0;
+        let x1 = ((x + w) / LOGICAL_W) * 2.0 - 1.0;
+        let y1 = 1.0 - ((y + h) / LOGICAL_H) * 2.0;
+        let hw = w * 0.5;
+        let hh = h * 0.5;
+        let z = [0u8; 4];
+        let params = [hw, hh, radius.max(0.0), 0.0];
+        let first = self.verts.len() as c_int;
+        self.verts.push(BatchVert { x: x0, y: y0, u: 0.0, v: 0.0, col: tint, stroke: z, params, lx: -hw, ly: -hh });
+        self.verts.push(BatchVert { x: x1, y: y0, u: 1.0, v: 0.0, col: tint, stroke: z, params, lx: hw, ly: -hh });
+        self.verts.push(BatchVert { x: x1, y: y1, u: 1.0, v: 1.0, col: tint, stroke: z, params, lx: hw, ly: hh });
+        self.verts.push(BatchVert { x: x0, y: y0, u: 0.0, v: 0.0, col: tint, stroke: z, params, lx: -hw, ly: -hh });
+        self.verts.push(BatchVert { x: x1, y: y1, u: 1.0, v: 1.0, col: tint, stroke: z, params, lx: hw, ly: hh });
+        self.verts.push(BatchVert { x: x0, y: y1, u: 0.0, v: 1.0, col: tint, stroke: z, params, lx: -hw, ly: hh });
+        self.append_run(ProgKind::RoundedTex, tex, first, 6);
+    }
+
+    fn append_run(&mut self, prog: ProgKind, tex: c_uint, first: c_int, count: c_int) {
         if let Some(last) = self.runs.last_mut() {
             if last.prog == prog && last.tex == tex {
-                last.count += 6;
+                last.count += count;
                 return;
             }
         }
@@ -964,7 +1177,7 @@ impl Gles2Renderer {
             prog,
             tex,
             first,
-            count: 6,
+            count,
         });
     }
 }
@@ -989,9 +1202,15 @@ fn compile_program(gl: &GlFfi, vs_src: &str, fs_src: &str) -> c_uint {
         let a_pos = CString::new("a_pos").unwrap();
         let a_uv = CString::new("a_uv").unwrap();
         let a_col = CString::new("a_col").unwrap();
+        let a_stroke = CString::new("a_stroke").unwrap();
+        let a_params = CString::new("a_params").unwrap();
+        let a_local = CString::new("a_local").unwrap();
         (gl.bind_attrib_loc)(prog, 0, a_pos.as_ptr());
         (gl.bind_attrib_loc)(prog, 1, a_uv.as_ptr());
         (gl.bind_attrib_loc)(prog, 2, a_col.as_ptr());
+        (gl.bind_attrib_loc)(prog, 3, a_stroke.as_ptr());
+        (gl.bind_attrib_loc)(prog, 4, a_params.as_ptr());
+        (gl.bind_attrib_loc)(prog, 5, a_local.as_ptr());
         (gl.link_program)(prog);
 
         let u_tex = CString::new("u_tex").unwrap();

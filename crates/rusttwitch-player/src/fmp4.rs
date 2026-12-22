@@ -84,7 +84,7 @@ impl LiveFmp4Demuxer {
     /// Rebases PTS monotonically across an in-session `#EXT-X-DISCONTINUITY`.
     pub fn on_discontinuity(&mut self) {
         self.base_pts_ns = None;
-        self.pts_offset_ns = self.last_pts_ns.saturating_add(33_333_333);
+        self.pts_offset_ns = self.last_pts_ns.saturating_add(16_666_667);
     }
 
     /// Parses an `#EXT-X-MAP` initialization segment (`ftyp` + `moov`).
@@ -174,6 +174,40 @@ impl LiveFmp4Demuxer {
         mdat_payload: &[u8],
         out: &mut Vec<EsSample>,
     ) {
+        // Pre-scan all traf boxes on first segment so base_pts_ns anchors to min(video_dts, audio_dts)
+        // and neither track clamps initial frames to 0.
+        if self.base_pts_ns.is_none() {
+            let mut min_dts_ns: Option<i64> = None;
+            for (btype, traf) in iter_boxes(moof_payload) {
+                if &btype != b"traf" {
+                    continue;
+                }
+                let mut tid = 0u32;
+                let mut bdt = 0u64;
+                for (sub, sp) in iter_boxes(traf) {
+                    if &sub == b"tfhd" && sp.len() >= 8 {
+                        tid = u32::from_be_bytes([sp[4], sp[5], sp[6], sp[7]]);
+                    } else if &sub == b"tfdt" && sp.len() >= 8 {
+                        if sp[0] == 1 && sp.len() >= 12 {
+                            bdt = u64::from_be_bytes([sp[4], sp[5], sp[6], sp[7], sp[8], sp[9], sp[10], sp[11]]);
+                        } else {
+                            bdt = u32::from_be_bytes([sp[4], sp[5], sp[6], sp[7]]) as u64;
+                        }
+                    }
+                }
+                if let Some(tr) = self.tracks.iter().find(|t| t.track_id == tid) {
+                    let ts = tr.timescale.max(1) as i128;
+                    let dts_ns = ((bdt as i128) * 1_000_000_000i128 / ts) as i64;
+                    min_dts_ns = Some(match min_dts_ns {
+                        Some(cur) => cur.min(dts_ns),
+                        None => dts_ns,
+                    });
+                }
+            }
+            if let Some(m) = min_dts_ns {
+                self.base_pts_ns = Some(m);
+            }
+        }
         let mut traf_cursor = 0usize;
         for (btype, traf) in iter_boxes(moof_payload) {
             if &btype != b"traf" {
@@ -578,6 +612,7 @@ fn avcc_to_annex_b(
     let mut p = 0usize;
     let mut is_idr = false;
     let mut has_sps = false;
+    let mut has_pps = false;
     let mut body = Vec::with_capacity(sample.len() + 32);
 
     while p + nls <= sample.len() {
@@ -595,6 +630,8 @@ fn avcc_to_annex_b(
             is_idr = true;
         } else if ntype == 7 {
             has_sps = true;
+        } else if ntype == 8 {
+            has_pps = true;
         }
         body.extend_from_slice(&[0, 0, 0, 1]);
         body.extend_from_slice(nal);
@@ -603,7 +640,7 @@ fn avcc_to_annex_b(
     if body.is_empty() {
         return None;
     }
-    if is_idr && !has_sps && !sps_pps.is_empty() {
+    if is_idr && !(has_sps && has_pps) && !sps_pps.is_empty() {
         let mut full = Vec::with_capacity(sps_pps.len() + body.len());
         full.extend_from_slice(sps_pps);
         full.extend_from_slice(&body);

@@ -58,12 +58,12 @@ impl Default for AppConfig {
             chat_opacity_pct: 85,
             chat_font_scale_pct: 100,
             seventv_enabled: true,
-            low_latency: true,
+            low_latency: false,
             prefer_60fps: true,
             preferred_quality: "auto".to_string(),
             texture_cache_mb: 24,
             animations_enabled: true,
-            oauth_client_id: String::new(),
+            oauth_client_id: crate::twitch::TV_OAUTH_CLIENT_ID.to_string(),
             auth: AuthTokens::default(),
         }
     }
@@ -139,7 +139,9 @@ impl AppConfig {
             cfg.animations_enabled = b;
         }
         if let Some(s) = v.get("oauth_client_id").and_then(|x| x.as_str()) {
-            cfg.oauth_client_id = s.to_string();
+            if !s.trim().is_empty() {
+                cfg.oauth_client_id = s.to_string();
+            }
         }
         if let Some(s) = v.get("auth_access_token").and_then(|x| x.as_str()) {
             cfg.auth.access_token = s.to_string();

@@ -25,18 +25,49 @@ pub fn render_to_png(dl: &DrawList, out_path: &Path) -> std::io::Result<()> {
                 y,
                 w: rw,
                 h: rh,
+                radius,
                 fill,
                 stroke,
                 stroke_w,
+            } => {
+                draw_sdf_rounded(&mut fb, w, h, *x, *y, *rw, *rh, *radius, *fill, *stroke, *stroke_w);
+            }
+            DrawCmd::ShadowRect {
+                x,
+                y,
+                w: rw,
+                h: rh,
+                radius,
+                blur,
+                color,
+            } => {
+                draw_sdf_shadow(&mut fb, w, h, *x, *y, *rw, *rh, *radius, *blur, *color);
+            }
+            DrawCmd::HorizGradientRect {
+                x,
+                y,
+                w: rw,
+                h: rh,
+                left,
+                right,
                 ..
             } => {
-                fill_rect(&mut fb, w, h, *x, *y, *rw, *rh, *fill);
-                if *stroke_w > 0.0 && stroke[3] > 0 {
-                    let sw = *stroke_w;
-                    fill_rect(&mut fb, w, h, *x, *y, *rw, sw, *stroke);
-                    fill_rect(&mut fb, w, h, *x, *y + *rh - sw, *rw, sw, *stroke);
-                    fill_rect(&mut fb, w, h, *x, *y, sw, *rh, *stroke);
-                    fill_rect(&mut fb, w, h, *x + *rw - sw, *y, sw, *rh, *stroke);
+                let x0 = (*x).max(0.0) as usize;
+                let y0 = (*y).max(0.0) as usize;
+                let x1 = ((*x + *rw).min(w as f32)).max(0.0) as usize;
+                let y1 = ((*y + *rh).min(h as f32)).max(0.0) as usize;
+                let denom = (x1.saturating_sub(x0)).max(1) as f32;
+                for px in x0..x1 {
+                    let t = (px - x0) as f32 / denom;
+                    let col = [
+                        (left[0] as f32 + (right[0] as f32 - left[0] as f32) * t) as u8,
+                        (left[1] as f32 + (right[1] as f32 - left[1] as f32) * t) as u8,
+                        (left[2] as f32 + (right[2] as f32 - left[2] as f32) * t) as u8,
+                        (left[3] as f32 + (right[3] as f32 - left[3] as f32) * t) as u8,
+                    ];
+                    for py in y0..y1 {
+                        blend_px(&mut fb[(py * w + px) * 4..][..4], col);
+                    }
                 }
             }
             DrawCmd::GradientRect {
@@ -268,4 +299,95 @@ fn adler32(data: &[u8]) -> u32 {
         b = (b + a) % 65521;
     }
     (b << 16) | a
+}
+
+fn sd_rounded_box(px: f32, py: f32, hw: f32, hh: f32, r: f32) -> f32 {
+    let qx = px.abs() - hw + r;
+    let qy = py.abs() - hh + r;
+    let out_d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+    qx.max(qy).min(0.0) + out_d - r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_sdf_rounded(
+    fb: &mut [u8],
+    w: usize,
+    h: usize,
+    x: f32,
+    y: f32,
+    rw: f32,
+    rh: f32,
+    radius: f32,
+    fill: Color,
+    stroke: Color,
+    stroke_w: f32,
+) {
+    if rw <= 0.0 || rh <= 0.0 {
+        return;
+    }
+    let hw = rw * 0.5;
+    let hh = rh * 0.5;
+    let cx = x + hw;
+    let cy = y + hh;
+    let r = radius.min(hw).min(hh).max(0.0);
+    let x0 = x.floor().max(0.0) as usize;
+    let y0 = y.floor().max(0.0) as usize;
+    let x1 = (x + rw).ceil().min(w as f32).max(0.0) as usize;
+    let y1 = (y + rh).ceil().min(h as f32).max(0.0) as usize;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let d = sd_rounded_box(px as f32 + 0.5 - cx, py as f32 + 0.5 - cy, hw, hh, r);
+            if d > 1.0 {
+                continue;
+            }
+            let aa = (0.75 - d).clamp(0.0, 1.0);
+            if stroke_w > 0.0 && stroke[3] > 0 && d > -stroke_w {
+                let col = [stroke[0], stroke[1], stroke[2], (stroke[3] as f32 * aa) as u8];
+                blend_px(&mut fb[(py * w + px) * 4..][..4], col);
+            } else if fill[3] > 0 {
+                let col = [fill[0], fill[1], fill[2], (fill[3] as f32 * aa) as u8];
+                blend_px(&mut fb[(py * w + px) * 4..][..4], col);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_sdf_shadow(
+    fb: &mut [u8],
+    w: usize,
+    h: usize,
+    x: f32,
+    y: f32,
+    rw: f32,
+    rh: f32,
+    radius: f32,
+    blur: f32,
+    color: Color,
+) {
+    if rw <= 0.0 || rh <= 0.0 || blur <= 0.5 || color[3] == 0 {
+        return;
+    }
+    let hw = rw * 0.5;
+    let hh = rh * 0.5;
+    let cx = x + hw;
+    let cy = y + hh;
+    let r = radius.min(hw).min(hh).max(0.0);
+    let x0 = (x - blur).floor().max(0.0) as usize;
+    let y0 = (y - blur).floor().max(0.0) as usize;
+    let x1 = (x + rw + blur).ceil().min(w as f32).max(0.0) as usize;
+    let y1 = (y + rh + blur).ceil().min(h as f32).max(0.0) as usize;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let d = sd_rounded_box(px as f32 + 0.5 - cx, py as f32 + 0.5 - cy, hw, hh, r);
+            if d > blur {
+                continue;
+            }
+            let t = ((blur - d) / (blur + 1.0)).clamp(0.0, 1.0);
+            let a = (color[3] as f32 * t * t) as u8;
+            if a > 0 {
+                blend_px(&mut fb[(py * w + px) * 4..][..4], [color[0], color[1], color[2], a]);
+            }
+        }
+    }
 }

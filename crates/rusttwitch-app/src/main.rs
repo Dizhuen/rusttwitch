@@ -11,6 +11,7 @@ mod devmode;
 mod handlers;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,7 +31,7 @@ use rusttwitch_ui::{
 use rusttwitch_webos::{Gles2Renderer, PlatformEvent, WebOsWindow};
 
 use crate::devmode::DevModeServer;
-use crate::handlers::{ActivePlayback, AsyncMsg, ThumbnailLoader};
+use crate::handlers::{spawn_device_auth_worker, ActivePlayback, AsyncMsg, ThumbnailLoader};
 
 /// Spotifast-verified directional repeat cadence (90 ms).
 const REPEAT_CADENCE: Duration = Duration::from_millis(90);
@@ -119,6 +120,9 @@ fn request_visible_thumbnails(
             for st in &list[start..end] {
                 if !st.preview_url.is_empty() && !gl.has_texture(&st.preview_url) {
                     thumb_loader.request(&st.preview_url);
+                }
+                if !st.avatar_url.is_empty() && !gl.has_texture(&st.avatar_url) {
+                    thumb_loader.request(&st.avatar_url);
                 }
             }
         }
@@ -212,6 +216,8 @@ fn main() {
     spawn_load_categories(Arc::clone(&http), msg_tx.clone());
 
     let mut active_playback: Option<ActivePlayback> = None;
+    let mut auth_stop: Option<Arc<AtomicBool>> = None;
+    let mut ui_dirty = true;
     let mut dl = DrawList::default();
     let mut events = Vec::new();
     let mut last_tick = Instant::now();
@@ -285,16 +291,59 @@ fn main() {
                     gl.upload_video_frame(vf.width, vf.height, &vf.rgba);
                     state.has_desktop_video_frame = true;
                 }
+                AsyncMsg::AuthDeviceCode(info) => {
+                    state.auth_device = Some(info);
+                    state.auth_waiting = true;
+                    state.auth_status_text.clear();
+                }
+                AsyncMsg::AuthStatus(msg) => {
+                    state.auth_status_text = msg;
+                }
+                AsyncMsg::AuthSuccess(tokens) => {
+                    state.auth_waiting = false;
+                    state.auth_device = None;
+                    state.auth_status_text.clear();
+                    let uname = tokens.user_login.clone();
+                    cfg.auth = tokens;
+                    let _ = cfg.save_to(&cfg_dir);
+                    state.status_toast = Some(if cfg.language == rusttwitch_core::i18n::Language::Ru {
+                        format!("Вход выполнен: @{uname}")
+                    } else {
+                        format!("Signed in as @{uname}")
+                    });
+                    // Immediately fetch live followed channels!
+                    let cid = cfg.oauth_client_id.clone();
+                    let auth = cfg.auth.clone();
+                    let h = Arc::clone(&http);
+                    let t = msg_tx.clone();
+                    thread::spawn(move || {
+                        let res = twitch::fetch_followed_streams(h.as_ref(), &cid, &auth)
+                            .map_err(|e| e.to_string());
+                        let _ = t.send(AsyncMsg::FollowingStreams(res));
+                    });
+                }
+                AsyncMsg::AuthExpired => {
+                    state.auth_waiting = false;
+                    state.auth_status_text = if cfg.language == rusttwitch_core::i18n::Language::Ru {
+                        "Код истёк — нажмите OK для нового".to_string()
+                    } else {
+                        "Code expired — press OK for a new one".to_string()
+                    };
+                }
             }
         }
 
         // 1b. Viewport-driven lazy thumbnail prefetching (loads all scrolled cards cleanly!)
         request_visible_thumbnails(&state, &gl, &thumb_loader);
 
-        // 2. Upload up to 4 decoded thumbnails/emotes per frame (60 FPS smooth budget)
-        for _ in 0..4 {
+        // 2. Upload decoded thumbnails/emotes (cap to 1/frame during playback to protect Starfish)
+        let max_uploads = if state.screen == ActiveScreen::Player { 1 } else { 4 };
+        for _ in 0..max_uploads {
             match thumb_rx.try_recv() {
-                Ok((key, img)) => gl.upload_thumbnail(key, &img),
+                Ok((key, img)) => {
+                    gl.upload_thumbnail(key, &img);
+                    ui_dirty = true;
+                }
                 Err(_) => break,
             }
         }
@@ -365,6 +414,7 @@ fn main() {
             if state.osd_timer_secs <= 0.0 {
                 state.osd_visible = false;
                 state.player_focus = PlayerFocus::OsdBar;
+                ui_dirty = true;
             }
         }
 
@@ -373,18 +423,30 @@ fn main() {
         let t_scroll = state.target_scroll_y();
         let t_osd = state.target_osd_alpha();
         let t_chat = if cfg.chat_visible { 336.0 } else { 0.0 };
+        let settled_before = state.anim.is_settled(t_rail, t_scroll, t_osd, t_chat);
         state
             .anim
             .step(t_rail, t_scroll, t_osd, t_chat, dt, cfg.animations_enabled);
+        let settled_after = state.anim.is_settled(t_rail, t_scroll, t_osd, t_chat);
+        if !settled_before || !settled_after {
+            ui_dirty = true;
+        }
 
-        // 6. Render frame
-        build_draw_list(&state, &cfg, &mut dl);
-        gl.render(&dl, win_w, win_h);
-        win.swap_buffers();
+        // 6. Render frame — skip redundant fullscreen GLES2 swaps during idle hardware video playback
+        // to save ~500 MB/s memory bandwidth on Mali-400 + webOS compositor!
+        let should_render = ui_dirty
+            || state.has_desktop_video_frame
+            || opts.visual_test_dir.is_some();
+        if should_render {
+            build_draw_list(&state, &cfg, &mut dl);
+            gl.render(&dl, win_w, win_h);
+            win.swap_buffers();
+            ui_dirty = false;
+        }
 
         // 7. Poll/wait SDL2 events
-        let wait_ms = if state.anim.is_settled(t_rail, t_scroll, t_osd, t_chat)
-            && state.screen != ActiveScreen::Player
+        let wait_ms = if settled_after
+            && !state.has_desktop_video_frame
             && opts.visual_test_dir.is_none()
         {
             32
@@ -392,6 +454,9 @@ fn main() {
             16
         };
         win.poll_events(wait_ms, &mut events);
+        if !events.is_empty() {
+            ui_dirty = true;
+        }
         for ev in events.drain(..) {
             match ev {
                 PlatformEvent::Quit => running = false,
@@ -413,6 +478,7 @@ fn main() {
                         &mut cfg_dirty,
                         &cfg_dir,
                         &mut active_playback,
+                        &mut auth_stop,
                         &mut gl,
                         &thumb_loader,
                         Arc::clone(&http),
@@ -432,6 +498,7 @@ fn main() {
                         &mut cfg_dirty,
                         &cfg_dir,
                         &mut active_playback,
+                        &mut auth_stop,
                         &mut gl,
                         &thumb_loader,
                         Arc::clone(&http),
@@ -498,10 +565,57 @@ fn handle_pointer_move(x: f32, y: f32, dl: &DrawList, state: &mut UiState) {
                 state.focus = FocusZone::Content;
                 state.settings_idx = idx;
             }
+            HitTarget::AuthAction => {
+                state.focus = FocusZone::Content;
+            }
             HitTarget::PlayerOsdButton(_)
             | HitTarget::PlayerChatToggle
             | HitTarget::PlayerSettingRow(_) => {}
         }
+    }
+}
+
+fn trigger_device_auth(
+    state: &mut UiState,
+    cfg: &AppConfig,
+    auth_stop: &mut Option<Arc<AtomicBool>>,
+    http: Arc<dyn HttpClient>,
+    tx: mpsc::Sender<AsyncMsg>,
+) {
+    if let Some(prev) = auth_stop.take() {
+        prev.store(true, Ordering::Relaxed);
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    *auth_stop = Some(Arc::clone(&stop));
+    state.auth_waiting = true;
+    state.auth_status_text.clear();
+    spawn_device_auth_worker(http, cfg.oauth_client_id.clone(), stop, tx);
+}
+
+fn handle_account_setting_action(
+    state: &mut UiState,
+    cfg: &mut AppConfig,
+    cfg_dir: &std::path::Path,
+    auth_stop: &mut Option<Arc<AtomicBool>>,
+    http: Arc<dyn HttpClient>,
+    tx: mpsc::Sender<AsyncMsg>,
+) {
+    if cfg.auth.is_signed_in() {
+        cfg.auth = rusttwitch_core::models::AuthTokens::default();
+        let _ = cfg.save_to(cfg_dir);
+        state.following_streams.clear();
+        state.auth_device = None;
+        state.auth_waiting = false;
+        state.status_toast = Some(if cfg.language == rusttwitch_core::i18n::Language::Ru {
+            "Вы вышли из аккаунта Twitch".to_string()
+        } else {
+            "Signed out of Twitch".to_string()
+        });
+    } else {
+        state.rail_idx = 3;
+        state.screen = ActiveScreen::Following;
+        state.focus = FocusZone::Content;
+        trigger_device_auth(state, cfg, auth_stop, http, tx);
     }
 }
 
@@ -515,6 +629,7 @@ fn handle_pointer_click(
     cfg_dirty: &mut bool,
     cfg_dir: &std::path::Path,
     active_playback: &mut Option<ActivePlayback>,
+    auth_stop: &mut Option<Arc<AtomicBool>>,
     gl: &mut Gles2Renderer,
     thumb_loader: &ThumbnailLoader,
     http: Arc<dyn HttpClient>,
@@ -584,7 +699,7 @@ fn handle_pointer_click(
         match target {
             HitTarget::RailItem(idx) => {
                 state.rail_idx = idx;
-                activate_rail_item(state, cfg, cfg_dirty, cfg_dir, thumb_loader, http, tx);
+                activate_rail_item(state, cfg, cfg_dirty, cfg_dir, auth_stop, thumb_loader, http, tx);
             }
             HitTarget::StreamCard(idx) => {
                 state.focus = FocusZone::Content;
@@ -620,7 +735,15 @@ fn handle_pointer_click(
             HitTarget::SettingsRow(idx) => {
                 state.focus = FocusZone::Content;
                 state.settings_idx = idx;
-                step_main_setting(idx, true, cfg, cfg_dirty);
+                if idx == 9 {
+                    handle_account_setting_action(state, cfg, cfg_dir, auth_stop, http, tx);
+                } else {
+                    step_main_setting(idx, true, cfg, cfg_dirty);
+                }
+            }
+            HitTarget::AuthAction => {
+                state.focus = FocusZone::Content;
+                trigger_device_auth(state, cfg, auth_stop, http, tx);
             }
             HitTarget::PlayerOsdButton(_)
             | HitTarget::PlayerChatToggle
@@ -958,6 +1081,7 @@ fn handle_remote_key(
     cfg_dirty: &mut bool,
     cfg_dir: &std::path::Path,
     active_playback: &mut Option<ActivePlayback>,
+    auth_stop: &mut Option<Arc<AtomicBool>>,
     gl: &mut Gles2Renderer,
     thumb_loader: &ThumbnailLoader,
     http: Arc<dyn HttpClient>,
@@ -1173,13 +1297,13 @@ fn handle_remote_key(
             RemoteKey::Back => {
                 if state.screen != ActiveScreen::Home {
                     state.rail_idx = 0;
-                    activate_rail_item(state, cfg, cfg_dirty, cfg_dir, thumb_loader, http, tx);
+                    activate_rail_item(state, cfg, cfg_dirty, cfg_dir, auth_stop, thumb_loader, http, tx);
                 } else {
                     state.focus = FocusZone::Content;
                 }
             }
             RemoteKey::Ok => {
-                activate_rail_item(state, cfg, cfg_dirty, cfg_dir, thumb_loader, http, tx);
+                activate_rail_item(state, cfg, cfg_dirty, cfg_dir, auth_stop, thumb_loader, http, tx);
             }
             _ => {}
         }
@@ -1187,11 +1311,58 @@ fn handle_remote_key(
     }
 
     match state.screen {
-        ActiveScreen::Home | ActiveScreen::CategoryStreams | ActiveScreen::Following => {
-            let list = match state.screen {
-                ActiveScreen::Home => &state.top_streams,
-                ActiveScreen::CategoryStreams => &state.category_streams,
-                _ => &state.following_streams,
+        ActiveScreen::Following if !cfg.auth.is_signed_in() => match key {
+            RemoteKey::Left | RemoteKey::Back => state.focus = FocusZone::Rail,
+            RemoteKey::Ok => trigger_device_auth(state, cfg, auth_stop, http, tx),
+            _ => {}
+        },
+        ActiveScreen::Home => {
+            let len = state.top_streams.len();
+            match key {
+                RemoteKey::Left => {
+                    if state.grid_idx == 0 || (state.grid_idx - 1).is_multiple_of(4) {
+                        state.focus = FocusZone::Rail;
+                    } else {
+                        state.grid_idx -= 1;
+                    }
+                }
+                RemoteKey::Right => {
+                    if state.grid_idx > 0 && (state.grid_idx - 1) % 4 < 3 && state.grid_idx + 1 < len {
+                        state.grid_idx += 1;
+                    }
+                }
+                RemoteKey::Up => {
+                    if state.grid_idx >= 5 {
+                        state.grid_idx -= 4;
+                    } else {
+                        state.grid_idx = 0;
+                    }
+                }
+                RemoteKey::Down => {
+                    if state.grid_idx == 0 {
+                        if len > 1 {
+                            state.grid_idx = 1;
+                        }
+                    } else if state.grid_idx + 4 < len {
+                        state.grid_idx += 4;
+                    } else if len > 1 && ((state.grid_idx - 1) / 4) < ((len - 2) / 4) {
+                        state.grid_idx = len - 1;
+                    }
+                }
+                RemoteKey::Back => state.focus = FocusZone::Rail,
+                RemoteKey::Ok => {
+                    if let Some(st) = state.top_streams.get(state.grid_idx).cloned() {
+                        open_stream(st, state, cfg, active_playback, gl, http, tx);
+                    }
+                }
+                _ => {}
+            }
+        }
+        ActiveScreen::CategoryStreams | ActiveScreen::Following => {
+            let list = if state.screen == ActiveScreen::CategoryStreams {
+                &state.category_streams
+            } else {
+                &state.following_streams
             };
             let len = list.len();
             match key {
@@ -1288,7 +1459,11 @@ fn handle_remote_key(
                 }
             }
             RemoteKey::Right | RemoteKey::Ok => {
-                step_main_setting(state.settings_idx, true, cfg, cfg_dirty);
+                if state.settings_idx == 9 {
+                    handle_account_setting_action(state, cfg, cfg_dir, auth_stop, http, tx);
+                } else {
+                    step_main_setting(state.settings_idx, true, cfg, cfg_dirty);
+                }
             }
             RemoteKey::Up => state.settings_idx = state.settings_idx.saturating_sub(1),
             RemoteKey::Down if state.settings_idx < 10 => {
@@ -1391,11 +1566,13 @@ fn handle_search_key(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn activate_rail_item(
     state: &mut UiState,
     cfg: &AppConfig,
     cfg_dirty: &mut bool,
     cfg_dir: &std::path::Path,
+    auth_stop: &mut Option<Arc<AtomicBool>>,
     thumb_loader: &ThumbnailLoader,
     http: Arc<dyn HttpClient>,
     tx: mpsc::Sender<AsyncMsg>,
@@ -1430,6 +1607,8 @@ fn activate_rail_item(
                         .map_err(|e| e.to_string());
                     let _ = tx.send(AsyncMsg::FollowingStreams(res));
                 });
+            } else if !state.auth_waiting && state.auth_device.is_none() {
+                trigger_device_auth(state, cfg, auth_stop, http, tx);
             }
         }
         _ => {
@@ -1531,9 +1710,18 @@ fn run_render_screens(out_dir: &std::path::Path, cfg: &AppConfig) {
         ("home.png", ActiveScreen::Home),
         ("browse.png", ActiveScreen::Browse),
         ("search.png", ActiveScreen::Search),
+        ("following.png", ActiveScreen::Following),
         ("player.png", ActiveScreen::Player),
         ("settings.png", ActiveScreen::Settings),
     ];
+    state.auth_device = Some(rusttwitch_core::models::DeviceCodeInfo {
+        device_code: "demo".to_string(),
+        user_code: "YKRJWCZL".to_string(),
+        verification_uri: "https://www.twitch.tv/activate".to_string(),
+        expires_in: 1800,
+        interval: 5,
+    });
+    state.auth_waiting = true;
     for (name, scr) in screens {
         state.screen = scr;
         build_draw_list(&state, cfg, &mut dl);

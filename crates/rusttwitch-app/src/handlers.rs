@@ -15,7 +15,7 @@ use rusttwitch_core::http::{HttpClient, HttpRequest};
 use rusttwitch_core::irc::{anon_handshake_lines, parse_irc_line, IrcEvent, TwitchWsClient};
 use rusttwitch_core::jpeg::{decode_image_rgba, RgbaImage};
 use rusttwitch_core::logger;
-use rusttwitch_core::models::{CategoryInfo, ChatMessage, StreamInfo};
+use rusttwitch_core::models::{AuthTokens, CategoryInfo, ChatMessage, DeviceCodeInfo, StreamInfo};
 use rusttwitch_core::seventv::SevenTvEmoteSet;
 use rusttwitch_core::twitch;
 use rusttwitch_player::demux::{EsKind, EsSample, LiveTsDemuxer};
@@ -36,6 +36,80 @@ pub enum AsyncMsg {
     ChatMessage(ChatMessage),
     SevenTvLoaded(usize),
     VideoFrame(VideoFrame),
+    AuthDeviceCode(DeviceCodeInfo),
+    AuthStatus(String),
+    AuthSuccess(AuthTokens),
+    AuthExpired,
+}
+
+/// Starts a background Twitch OAuth 2.0 Device Code Flow worker (`twitch.tv/activate`).
+pub fn spawn_device_auth_worker(
+    http: Arc<dyn HttpClient>,
+    client_id: String,
+    stop: Arc<AtomicBool>,
+    tx: mpsc::Sender<AsyncMsg>,
+) {
+    thread::spawn(move || {
+        let cid = if client_id.trim().is_empty() {
+            twitch::TV_OAUTH_CLIENT_ID.to_string()
+        } else {
+            client_id.trim().to_string()
+        };
+        match twitch::start_device_code_flow(http.as_ref(), &cid) {
+            Ok(info) => {
+                logger::log_line(
+                    "INFO",
+                    "auth",
+                    &format!("Twitch DCF code issued: {} ({})", info.user_code, info.verification_uri),
+                );
+                let device_code = info.device_code.clone();
+                let mut interval_secs = info.interval.max(4);
+                let deadline = Instant::now() + Duration::from_secs(info.expires_in.min(1800));
+                let _ = tx.send(AsyncMsg::AuthDeviceCode(info));
+
+                while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    for _ in 0..(interval_secs * 4) {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match twitch::poll_device_code_token(http.as_ref(), &cid, &device_code) {
+                        Ok(twitch::DevicePollResult::Authorized(tokens)) => {
+                            logger::log_line(
+                                "INFO",
+                                "auth",
+                                &format!("Twitch DCF authorized as @{}", tokens.user_login),
+                            );
+                            let _ = tx.send(AsyncMsg::AuthSuccess(tokens));
+                            return;
+                        }
+                        Ok(twitch::DevicePollResult::SlowDown) => {
+                            interval_secs = (interval_secs + 2).min(15);
+                        }
+                        Ok(twitch::DevicePollResult::Expired) => {
+                            let _ = tx.send(AsyncMsg::AuthExpired);
+                            return;
+                        }
+                        Ok(twitch::DevicePollResult::Pending) => {}
+                        Err(e) => {
+                            logger::log_line("WARN", "auth", &format!("DCF poll error: {e}"));
+                        }
+                    }
+                }
+                if !stop.load(Ordering::Relaxed) {
+                    let _ = tx.send(AsyncMsg::AuthExpired);
+                }
+            }
+            Err(e) => {
+                logger::log_line("WARN", "auth", &format!("DCF start failed: {e}"));
+                let _ = tx.send(AsyncMsg::AuthStatus(format!("Auth error: {e}")));
+            }
+        }
+    });
 }
 
 /// Hard-capped 2-worker thumbnail & emote loader with 24 MB disk cache (AGENTS.md Invariant #3.4).
@@ -452,14 +526,29 @@ fn run_hls_prefetch_worker(
                     continue;
                 }
             }
+
+            let mut seg_bytes_opt = None;
+            for attempt in 0..2 {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                match http.execute(&HttpRequest::get(seg.url.clone()).with_timeout_ms(8_000)) {
+                    Ok(r) if r.status == 200 && !r.body.is_empty() => {
+                        seg_bytes_opt = Some(r.body);
+                        break;
+                    }
+                    _ if attempt == 0 => {
+                        thread::sleep(Duration::from_millis(120));
+                    }
+                    _ => {}
+                }
+            }
+            let Some(seg_bytes) = seg_bytes_opt else {
+                last_seq = Some(seg.seq);
+                continue;
+            };
             last_seq = Some(seg.seq);
             fetched_any = true;
-
-            let seg_bytes =
-                match http.execute(&HttpRequest::get(seg.url.clone()).with_timeout_ms(8_000)) {
-                    Ok(r) if r.status == 200 => r.body,
-                    _ => continue,
-                };
 
             if let Some(dec) = &desktop_dec {
                 dec.push_ts_chunk(seg_bytes.clone());
@@ -479,10 +568,10 @@ fn run_hls_prefetch_worker(
             if use_starfish {
                 let mut samples = Vec::with_capacity(256);
                 let is_ts = seg_bytes.first().copied() == Some(0x47);
-                let mut reset = pending_reset;
+                let reset = pending_reset;
                 pending_reset = false;
                 if seg.discontinuity {
-                    reset = true;
+                    // Only rebase PTS monotonically — do NOT tear down Starfish unless #EXT-X-MAP changed!
                     if is_ts {
                         demux.on_discontinuity(&mut samples);
                         samples.clear();
@@ -532,7 +621,7 @@ fn run_hls_prefetch_worker(
         }
 
         // Short poll cadence so new 2s HLS segments are fetched immediately without starving Starfish.
-        let sleep_ms = if fetched_any { 200 } else { 400 };
+        let sleep_ms = if fetched_any { 80 } else { 360 };
         let steps = sleep_ms / 40;
         for _ in 0..steps {
             if stop.load(Ordering::Relaxed) {
@@ -574,6 +663,7 @@ fn run_starfish_feeder_worker(
     let mut last_paused = false;
     let mut last_play_retry = Instant::now();
     let mut stream_meta: Option<(u32, u32, f32, u32, u32)> = None;
+    let mut clock_ns: i64 = 0;
 
     while !stop.load(Ordering::Relaxed) {
         // 1. Handle pause/resume state
@@ -618,6 +708,7 @@ fn run_starfish_feeder_worker(
                         v_queue.clear();
                         a_queue.clear();
                         starfish = None;
+                        clock_ns = 0;
                         wait_for_idr = true;
                     }
                     for s in batch.samples {
@@ -691,22 +782,71 @@ fn run_starfish_feeder_worker(
                     sf.play();
                     last_play_retry = Instant::now();
                 }
-                // Drain ALL ready audio packets first (RustTube proven zero-stutter order)
-                while let Some(front) = a_queue.front() {
-                    match sf.feed_packet(&front.data, front.pts_ns, false) {
-                        Ok(true) => {
-                            a_queue.pop_front();
-                        }
-                        _ => break,
-                    }
+                // Update playback clock from Starfish SF_EVENT_FRAME_READY
+                let hw_frame_ns = sf.last_frame_ns();
+                let hw_started = hw_frame_ns >= 0;
+                if hw_started {
+                    clock_ns = hw_frame_ns;
                 }
-                // Then drain video packets until hardware buffer reports BufferFull
-                while let Some(front) = v_queue.front() {
-                    match sf.feed_packet(&front.data, front.pts_ns, true) {
-                        Ok(true) => {
-                            v_queue.pop_front();
+                // Tight sliding feed window (3.0s steady-state, 4.0s startup) + chronological A/V interleaving
+                // prevents multi-second audio lead and Starfish ES buffer oscillation / micro-stutter.
+                let feed_limit_ns = clock_ns.saturating_add(if hw_started {
+                    3_000_000_000
+                } else {
+                    4_000_000_000
+                });
+                let mut a_full = false;
+                let mut v_full = false;
+                let mut fed = 0usize;
+                while !(a_full && v_full) && fed < 64 {
+                    let a_pts = if a_full {
+                        None
+                    } else {
+                        a_queue
+                            .front()
+                            .filter(|p| p.pts_ns <= feed_limit_ns)
+                            .map(|p| p.pts_ns)
+                    };
+                    let v_pts = if v_full {
+                        None
+                    } else {
+                        v_queue
+                            .front()
+                            .filter(|p| p.pts_ns <= feed_limit_ns)
+                            .map(|p| p.pts_ns)
+                    };
+                    let pick_audio = match (a_pts, v_pts) {
+                        (Some(ap), Some(vp)) => ap <= vp,
+                        (Some(_), None) => true,
+                        (None, Some(_)) => false,
+                        (None, None) => break,
+                    };
+                    if pick_audio {
+                        let front = a_queue.front().unwrap();
+                        match sf.feed_packet(&front.data, front.pts_ns, false) {
+                            Ok(true) => {
+                                a_queue.pop_front();
+                                fed += 1;
+                            }
+                            Ok(false) => a_full = true,
+                            Err(_) => {
+                                need_reopen = true;
+                                break;
+                            }
                         }
-                        _ => break,
+                    } else {
+                        let front = v_queue.front().unwrap();
+                        match sf.feed_packet(&front.data, front.pts_ns, true) {
+                            Ok(true) => {
+                                v_queue.pop_front();
+                                fed += 1;
+                            }
+                            Ok(false) => v_full = true,
+                            Err(_) => {
+                                need_reopen = true;
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -716,6 +856,7 @@ fn run_starfish_feeder_worker(
             v_queue.clear();
             a_queue.clear();
             starfish = None;
+            clock_ns = 0;
             wait_for_idr = true;
         }
 

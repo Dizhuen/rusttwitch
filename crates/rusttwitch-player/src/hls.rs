@@ -54,10 +54,16 @@ pub fn parse_master_playlist(m3u8: &str, base_url: &str) -> Vec<HlsVariant> {
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(0);
                 let codecs = extract_attr(&inf, "CODECS").unwrap_or_default();
+                let video_group = extract_attr(&inf, "VIDEO").unwrap_or_default();
                 let fps = extract_attr(&inf, "FRAME-RATE")
                     .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(30.0);
-                let video_group = extract_attr(&inf, "VIDEO").unwrap_or_default();
+                    .unwrap_or_else(|| {
+                        if video_group.contains("p60") || video_group.contains("60") {
+                            60.0
+                        } else {
+                            30.0
+                        }
+                    });
                 let (width, height) = extract_attr(&inf, "RESOLUTION")
                     .and_then(|r| {
                         let (w, h) = r.split_once('x')?;

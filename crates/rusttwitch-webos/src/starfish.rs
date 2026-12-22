@@ -12,7 +12,7 @@
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_char, c_int, c_long};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,6 +31,7 @@ const SF_EVENT_UNLOADED: c_int = 0x17;
 const SF_EVENT_PLAYING: c_int = 0x1a;
 const SF_EVENT_PAUSED: c_int = 0x1b;
 const SF_EVENT_END_OF_STREAM: c_int = 0x1c;
+const SF_EVENT_DROPPED_FRAME: c_int = 0x30;
 
 const ACB_APP_FOREGROUND: c_long = 1;
 const ACB_APP_BACKGROUND: c_long = 2;
@@ -126,6 +127,7 @@ pub struct DecoderStatus {
     pub unloaded: AtomicU32,
     pub error_count: AtomicU32,
     pub last_frame_ns: AtomicI64,
+    pub dropped_frames: AtomicU64,
 }
 
 impl Default for DecoderStatus {
@@ -137,6 +139,7 @@ impl Default for DecoderStatus {
             unloaded: AtomicU32::new(0),
             error_count: AtomicU32::new(0),
             last_frame_ns: AtomicI64::new(-1),
+            dropped_frames: AtomicU64::new(0),
         }
     }
 }
@@ -166,7 +169,10 @@ fn dispatch_sf_event(status: &DecoderStatus, event: c_int, value: i64) {
     }
     match event {
         SF_EVENT_FRAME_READY => {
-            status.last_frame_ns.store(value, Ordering::Relaxed);
+            status.last_frame_ns.store(value, Ordering::Release);
+        }
+        SF_EVENT_DROPPED_FRAME => {
+            status.dropped_frames.fetch_add(1, Ordering::Relaxed);
         }
         SF_EVENT_LOADED | SF_EVENT_PRELOAD_COMPLETED => {
             status.loaded.store(1, Ordering::Release);
@@ -348,6 +354,7 @@ pub struct StarfishSession {
     area: (i32, i32, i32, i32),
     acb_loaded_sent: bool,
     acb_playing_sent: bool,
+    feed_buf: Vec<u8>,
 }
 
 unsafe impl Send for StarfishSession {}
@@ -479,6 +486,7 @@ impl StarfishSession {
             area,
             acb_loaded_sent: false,
             acb_playing_sent: false,
+            feed_buf: Vec::with_capacity(128),
         })
     }
 
@@ -510,7 +518,7 @@ impl StarfishSession {
                 if let Some(set_meta) = a.set_media_video_data {
                     let meta = format!(
                         r#"{{"context":"{}","content":"movie","video":{{"width":{},"height":{},"frameRate":{:.0},"scanType":"VIDEO_PROGRESSIVE","path":"network"}}}}"#,
-                        self.media_id, self.width, self.height, self.fps
+                        self.media_id, self.width.max(640), self.height.max(360), self.fps
                     );
                     if let Ok(meta_c) = CString::new(meta) {
                         let mut task: c_long = 0;
@@ -560,61 +568,83 @@ impl StarfishSession {
     /// Feeds one elementary-stream packet (`esData`: 1 = video, 2 = audio).
     /// Returns `Ok(true)` if accepted, `Ok(false)` on `"BufferFull"`/`"Pending"`.
     pub fn feed_packet(&mut self, data: &[u8], pts_ns: i64, is_video: bool) -> Result<bool> {
+        use std::io::Write;
         if data.is_empty() {
             return Ok(true);
         }
-        let json = format!(
+        self.feed_buf.clear();
+        let _ = write!(
+            &mut self.feed_buf,
             r#"{{"bufferAddr":"0x{:x}","bufferSize":{},"pts":{},"esData":{}}}"#,
             data.as_ptr() as usize,
             data.len(),
             pts_ns.max(0),
             if is_video { 1 } else { 2 }
         );
-        let c_json = CString::new(json).map_err(|e| Error::Platform(e.to_string()))?;
+        self.feed_buf.push(0);
+        let c_ptr = self.feed_buf.as_ptr() as *const c_char;
         let obj = self.storage.as_mut() as *mut StarfishStorage as *mut c_void;
 
-        let reply = unsafe {
+        fn classify_reply(bytes: &[u8]) -> Option<bool> {
+            if bytes.windows(2).any(|w| w == b"Ok") {
+                Some(true)
+            } else if bytes.windows(10).any(|w| w == b"BufferFull")
+                || bytes.windows(7).any(|w| w == b"Pending")
+            {
+                Some(false)
+            } else {
+                None
+            }
+        }
+
+        unsafe {
             if let Some(feed) = self.sf.feed_modern {
                 let mut out = ModernStdString {
                     ptr: ptr::null_mut(),
                     len: 0,
                     inline_or_cap: [0; 4],
                 };
-                feed(&mut out, obj, c_json.as_ptr());
-                let s = if !out.ptr.is_null() {
-                    CStr::from_ptr(out.ptr).to_string_lossy().into_owned()
+                feed(&mut out, obj, c_ptr);
+                let res = if !out.ptr.is_null() {
+                    let b = CStr::from_ptr(out.ptr).to_bytes();
+                    match classify_reply(b) {
+                        Some(ok) => Ok(ok),
+                        None => Err(Error::Platform(format!(
+                            "Starfish Feed error: {}",
+                            String::from_utf8_lossy(b)
+                        ))),
+                    }
                 } else {
-                    String::new()
+                    Err(Error::Platform("Starfish Feed empty reply".into()))
                 };
                 if let Some(dtor) = self.sf.dtor_str_modern {
                     dtor(&mut out);
                 }
-                s
+                res
             } else if let Some(feed) = self.sf.feed_legacy {
                 let mut out = LegacyStdString {
                     ptr: ptr::null_mut(),
                 };
-                feed(&mut out, obj, c_json.as_ptr());
-                let s = if !out.ptr.is_null() {
-                    CStr::from_ptr(out.ptr).to_string_lossy().into_owned()
+                feed(&mut out, obj, c_ptr);
+                let res = if !out.ptr.is_null() {
+                    let b = CStr::from_ptr(out.ptr).to_bytes();
+                    match classify_reply(b) {
+                        Some(ok) => Ok(ok),
+                        None => Err(Error::Platform(format!(
+                            "Starfish Feed error: {}",
+                            String::from_utf8_lossy(b)
+                        ))),
+                    }
                 } else {
-                    String::new()
+                    Err(Error::Platform("Starfish Feed empty reply".into()))
                 };
                 if let Some(dtor) = self.sf.dtor_str_legacy {
                     dtor(&mut out);
                 }
-                s
+                res
             } else {
-                return Err(Error::Platform("missing Starfish Feed symbol".into()));
+                Err(Error::Platform("missing Starfish Feed symbol".into()))
             }
-        };
-
-        if reply.contains("Ok") {
-            Ok(true)
-        } else if reply.contains("BufferFull") || reply.contains("Pending") {
-            Ok(false)
-        } else {
-            Err(Error::Platform(format!("Starfish Feed error: {reply}")))
         }
     }
 
@@ -630,6 +660,14 @@ impl StarfishSession {
 
     pub fn error_count(&self) -> u32 {
         self.status.error_count.load(Ordering::Relaxed)
+    }
+
+    pub fn last_frame_ns(&self) -> i64 {
+        self.status.last_frame_ns.load(Ordering::Acquire)
+    }
+
+    pub fn dropped_frames(&self) -> u64 {
+        self.status.dropped_frames.load(Ordering::Relaxed)
     }
 
     pub fn is_playing(&self) -> bool {
