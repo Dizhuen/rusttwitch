@@ -1,61 +1,122 @@
 #!/usr/bin/env python3
-"""Generates ultra-crisp flat 20x20 pixel-art webOS 3.5 icons & splash for RustTwitch.
+"""Generates ultra-crisp pixel-art webOS 3.5 icons & splash for RustTwitch.
 
-Zero gradients, zero smooth corners, zero shading clutter — pure 3-color flat pixel art
-with exact integer pixel scaling:
-  - icon_v2.png      (80x80,   4x4 px per sprite cell)
-  - largeIcon_v2.png (130x130, 6x6 px per sprite cell, centered on flat #9146FF)
-  - splash_v2.png    (1280x720, 12x12 px per sprite cell on flat #0E0E10)
-Also writes legacy names (icon.png, largeIcon.png, splash.png) for compatibility.
+Faithful reproduction of the RustTwitch pixel-art speech-bubble mascot:
+  - Dark purple outline / eyes / mouth: #331054
+  - Vibrant Twitch purple frame:        #9047FD
+  - White face interior:                #FFFFFF
+  - Blush cheeks:                       #FF7CA4
+  - Bubble geometry: exact 16x16 grid
+  - Face geometry:   exact 48-unit symmetric sub-grid (^^ eyes, blush, w mouth)
+
+Outputs:
+  - icon_v3.png      (80x80,   transparent RGBA — pairs with iconColor #FFFFFF)
+  - largeIcon_v3.png (130x130, transparent RGBA — pairs with iconColor #FFFFFF)
+  - splash_v3.png    (1280x720, centered on #0E0E10 dark TV background)
+Also writes legacy filenames (icon.png, largeIcon.png, splash.png) for compatibility.
 """
 import os
 import struct
 import sys
 import zlib
 
-# Pure 20x20 flat pixel-art Twitch speech-bubble mascot with crisp `^^` happy eyes.
-# Legend:
-#   . = background (#9146FF on icon tile, #0E0E10 on splash)
-#   O = crisp dark outline & ^^ eyes (#18181B)
-#   W = pure flat white (#FFFFFF)
-SPRITE_20 = [
-    "....................",
-    "....................",
-    "....OOOOOOOOOOOOOO..",
-    "...OOWWWWWWWWWWWWO..",
-    "..OOWWWWWWWWWWWWWO..",
-    "..OWWWWWWWWWWWWWWO..",
-    "..OWWWWWWWWWWWWWWO..",
-    "..OWWWOWWWWWOWWWWO..",
-    "..OWWOWOWWWOWOWWWO..",
-    "..OWWWWWWWWWWWWWWO..",
-    "..OWWWWWWWWWWWWWWO..",
-    "..OWWWWWWWWWWWWWWO..",
-    "..OWWWWWWWWWWWWWWO..",
-    "..OWWWWWWWWWWWWWOO..",
-    "..OOOOOWWWWWWWWOO...",
-    "......OWWWWWWWOO....",
-    "......OWWOOOOOO.....",
-    "......OOO...........",
-    "....................",
-    "....................",
+# Exact 16x16 outer speech-bubble grid extracted from the source icon.
+#   . = transparent
+#   D = dark purple outline (#331054)
+#   P = vibrant Twitch purple frame (#9047FD)
+#   W = pure white face interior (#FFFFFF)
+BUBBLE_16 = [
+    "................",
+    "................",
+    "....DDDDDDDDD...",
+    "...DPPPPPPPPPD..",
+    "..DPWWWWWWWWPD..",
+    "..DPWWWWWWWWPD..",
+    "..DPWWWWWWWWPD..",
+    "..DPWWWWWWWWPD..",
+    "..DPWWWWWWWWPD..",
+    "..DPWWWWWWWWPD..",
+    "..DPWWWWWWWPD...",
+    "..DPPPWPPPPD....",
+    "..DDDPPDDDD.....",
+    "....DPD.........",
+    "....DD..........",
+    "................",
 ]
 
-assert len(SPRITE_20) == 20 and all(len(r) == 20 for r in SPRITE_20)
+assert len(BUBBLE_16) == 16 and all(len(r) == 16 for r in BUBBLE_16)
 
-BG_PURPLE = (145, 70, 255)   # #9146FF
-BG_SPLASH = (14, 14, 16)     # #0E0E10
-OUTLINE = (24, 24, 27)       # #18181B
-WHITE = (255, 255, 255)      # #FFFFFF
+DARK = (51, 16, 84, 255)      # #331054
+PURPLE = (144, 71, 253, 255)  # #9047FD
+WHITE = (255, 255, 255, 255)  # #FFFFFF
+PINK = (255, 124, 164, 255)   # #FF7CA4
+TRANSPARENT = (0, 0, 0, 0)
+BG_SPLASH = (14, 14, 16, 255)  # #0E0E10
+
+# Face rectangles in normalized 48-unit coordinates (x0, y0, x1, y1, rgba).
+# Bubble occupies x=[2..14] -> [6..42], y=[2..15] -> [6..45], horizontal center = 24.0.
+FACE_RECTS_48 = [
+    # Left `^` eye
+    (15.0, 19.0, 17.3333, 21.0, DARK),
+    (17.3333, 17.0, 19.6667, 19.0, DARK),
+    (19.6667, 19.0, 22.0, 21.0, DARK),
+    # Right `^` eye (exact mirror around x=24.0)
+    (26.0, 19.0, 28.3333, 21.0, DARK),
+    (28.3333, 17.0, 30.6667, 19.0, DARK),
+    (30.6667, 19.0, 33.0, 21.0, DARK),
+    # Pink blush cheeks
+    (14.0, 23.0, 18.0, 25.0, PINK),
+    (30.0, 23.0, 34.0, 25.0, PINK),
+    # Cute `w` mouth
+    (21.0, 24.0, 22.0, 26.0, DARK),
+    (23.5, 25.0, 24.5, 26.0, DARK),
+    (26.0, 24.0, 27.0, 26.0, DARK),
+    (22.0, 26.0, 26.0, 27.0, DARK),
+]
 
 
-def write_png(path, w, h, rgb_fn):
+def sample_mascot_48(ux, uy):
+    """Point-sample the mascot at normalized 48-unit coords (ux, uy) in [0, 48)."""
+    if ux < 0.0 or ux >= 48.0 or uy < 0.0 or uy >= 48.0:
+        return TRANSPARENT
+    # Face details are drawn crisp on top of the white interior.
+    for x0, y0, x1, y1, color in FACE_RECTS_48:
+        if x0 <= ux < x1 and y0 <= uy < y1:
+            return color
+    gx = int(ux // 3.0)
+    gy = int(uy // 3.0)
+    ch = BUBBLE_16[gy][gx]
+    if ch == "D":
+        return DARK
+    if ch == "P":
+        return PURPLE
+    if ch == "W":
+        return WHITE
+    return TRANSPARENT
+
+
+def blend_over(fg, bg):
+    fa = fg[3]
+    if fa == 255:
+        return fg
+    if fa == 0:
+        return bg
+    inv = 255 - fa
+    return (
+        (fg[0] * fa + bg[0] * inv) // 255,
+        (fg[1] * fa + bg[1] * inv) // 255,
+        (fg[2] * fa + bg[2] * inv) // 255,
+        255,
+    )
+
+
+def write_png(path, w, h, rgba_fn):
     raw = bytearray()
     for y in range(h):
         raw.append(0)
         for x in range(w):
-            r, g, b = rgb_fn(x, y)
-            raw.extend((r, g, b, 255))
+            r, g, b, a = rgba_fn(x, y)
+            raw.extend((r, g, b, a))
 
     def chunk(tag, data):
         return (
@@ -76,19 +137,18 @@ def write_png(path, w, h, rgb_fn):
         f.write(png)
 
 
-def make_sampler(w, h, scale, bg_rgb):
-    box = 20 * scale
-    ox = (w - box) // 2
-    oy = (h - box) // 2
+def make_icon_sampler(w, h, box, bg=None):
+    ox = (w - box) / 2.0
+    oy = (h - box) / 2.0
 
     def sample(x, y):
-        if ox <= x < ox + box and oy <= y < oy + box:
-            ch = SPRITE_20[(y - oy) // scale][(x - ox) // scale]
-            if ch == "O":
-                return OUTLINE
-            if ch == "W":
-                return WHITE
-        return bg_rgb
+        # Sample exact pixel center for clean, crisp pixel-art edges without blur.
+        ux = ((x + 0.5) - ox) * 48.0 / box
+        uy = ((y + 0.5) - oy) * 48.0 / box
+        fg = sample_mascot_48(ux, uy)
+        if bg is None:
+            return fg
+        return blend_over(fg, bg)
 
     return sample
 
@@ -96,16 +156,21 @@ def make_sampler(w, h, scale, bg_rgb):
 def main():
     out_dir = sys.argv[1] if len(sys.argv) > 1 else "dist/icons"
     os.makedirs(out_dir, exist_ok=True)
-    # 80x80: exact 4x4 integer pixels
-    for name in ("icon_v2.png", "icon.png"):
-        write_png(os.path.join(out_dir, name), 80, 80, make_sampler(80, 80, 4, BG_PURPLE))
-    # 130x130: exact 6x6 integer pixels centered on flat #9146FF
-    for name in ("largeIcon_v2.png", "largeIcon.png"):
-        write_png(os.path.join(out_dir, name), 130, 130, make_sampler(130, 130, 6, BG_PURPLE))
-    # 1280x720: exact 12x12 integer pixels centered on flat #0E0E10
-    for name in ("splash_v2.png", "splash.png"):
-        write_png(os.path.join(out_dir, name), 1280, 720, make_sampler(1280, 720, 12, BG_SPLASH))
-    print(f"Generated flat 20x20 pixel-art webOS icons in {out_dir}")
+    # 80x80: exact 5px per bubble cell (16 * 5 = 80), transparent RGBA
+    for name in ("icon_v3.png", "icon.png"):
+        write_png(os.path.join(out_dir, name), 80, 80, make_icon_sampler(80, 80, 80.0))
+    # 130x130: crisp 8px per bubble cell (16 * 8 = 128), centered transparent RGBA
+    for name in ("largeIcon_v3.png", "largeIcon.png"):
+        write_png(os.path.join(out_dir, name), 130, 130, make_icon_sampler(130, 130, 128.0))
+    # 1280x720: crisp 18px per bubble cell (16 * 18 = 288), centered on flat #0E0E10
+    for name in ("splash_v3.png", "splash.png"):
+        write_png(
+            os.path.join(out_dir, name),
+            1280,
+            720,
+            make_icon_sampler(1280, 720, 288.0, BG_SPLASH),
+        )
+    print(f"Generated crisp RustTwitch pixel-art webOS icons (v3) in {out_dir}")
 
 
 if __name__ == "__main__":

@@ -1,9 +1,15 @@
-# RustTwitch — Handoff State (`v0.9.0`)
+# RustTwitch — Handoff State (`v0.9.2`)
 
 ## Current Verified State
 - **Target:** LG webOS 3.5 (`armv7-unknown-linux-gnueabi`, glibc 2.15, zero external crates / zero `ring`, `webosbrew/native-toolchain` `webos-d7ed7ee.6`).
-- **App ID:** `org.rusttwitch.app` (`packaging/webos/appinfo.json`, `"resolution": "1280x720"`).
-- **Tests:** 27/27 workspace unit tests pass (`cargo test --workspace`), zero warnings (`cargo clippy --workspace --all-targets -- -D warnings`), `--self-test`, `--render-screens` (6 screens), and live Xvfb + Mesa GLES 2.0 `--visual-test` (3 live screenshots visually verified via `view_file`).
+- **App ID:** `org.rusttwitch.app` (`packaging/webos/appinfo.json`, `"version": "0.9.2"`, `"resolution": "1280x720"`).
+- **Tests:** 27/27 workspace unit tests pass (`cargo test --workspace`), zero warnings (`cargo clippy --workspace --all-targets -- -D warnings`), `--self-test`, and `--render-screens` (6 screens visually verified via `view_file`).
+
+## Key Changes in `v0.9.2`
+1. **New Pixel-Art Mascot Icon (`v3` cache-busted webOS + in-app logo):**
+   - Replaced the launcher icons, splash screen, and in-app `TwitchLogo` with the user-supplied pixel-art speech-bubble mascot (`#331054` outline/eyes/mouth, `#9047FD` frame, `#FFFFFF` face, `#FF7CA4` blush cheeks, `^^` eyes, and `w` mouth) at exact integer pixel-grid scaling in `scripts/gen_webos_icons.py` and `scripts/gen_icon_atlas.py`.
+   - Regenerated `crates/rusttwitch-ui/src/icon_atlas.rs` and removed the purple tint on the sign-in hero card logo (`theme::WHITE`).
+   - Updated `packaging/webos/appinfo.json` to `version: "0.9.2"`, `icon_v3.png` / `largeIcon_v3.png` / `splash_v3.png`, and `iconColor: "#FFFFFF"` to bust LG webOS 3.5 launcher cache and give clean contrast around the dark outline.
 
 ## Key Changes in `v0.9.0`
 1. **Side-by-Side Chat Black Screen Fix (LG webOS 3.5 `AcbAPI`):**

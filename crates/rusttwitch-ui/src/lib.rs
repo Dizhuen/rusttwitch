@@ -1171,7 +1171,7 @@ fn render_following_screen(
     dl.stroked_rect(cx, cy, card_w, card_h, 20.0, theme::BG_SURFACE, theme::BORDER_HAIRLINE, 1.2);
 
     let left_w = card_w * 0.58;
-    dl.icon(IconKind::TwitchLogo, cx + 34.0, cy + 32.0, 34.0, theme::ACCENT_LIGHT);
+    dl.icon(IconKind::TwitchLogo, cx + 34.0, cy + 32.0, 34.0, theme::WHITE);
     dl.text(s.auth_title, cx + 80.0, cy + 35.0, 24.0, theme::WHITE, true);
     dl.text_clipped(s.auth_subtitle, cx + 34.0, cy + 78.0, 15.5, theme::TEXT_SECONDARY, false, left_w - 40.0);
 

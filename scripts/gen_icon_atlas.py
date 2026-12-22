@@ -39,47 +39,66 @@ def draw_icon(ctx, name, cx, cy, r):
     ctx.set_source_rgba(1.0, 1.0, 1.0, 1.0)
 
     if name == "TwitchLogo":
-        # Crisp flat 20x20 pixel-art Twitch mascot with ^^ eyes (identical to webOS launcher icon)
-        sprite = [
-            "....................",
-            "....................",
-            "....OOOOOOOOOOOOOO..",
-            "...OOWWWWWWWWWWWWO..",
-            "..OOWWWWWWWWWWWWWO..",
-            "..OWWWWWWWWWWWWWWO..",
-            "..OWWWWWWWWWWWWWWO..",
-            "..OWWWOWWWWWOWWWWO..",
-            "..OWWOWOWWWOWOWWWO..",
-            "..OWWWWWWWWWWWWWWO..",
-            "..OWWWWWWWWWWWWWWO..",
-            "..OWWWWWWWWWWWWWWO..",
-            "..OWWWWWWWWWWWWWWO..",
-            "..OWWWWWWWWWWWWWOO..",
-            "..OOOOOWWWWWWWWOO...",
-            "......OWWWWWWWOO....",
-            "......OWWOOOOOO.....",
-            "......OOO...........",
-            "....................",
-            "....................",
+        # Crisp pixel-art RustTwitch mascot (identical to webOS launcher icon)
+        bubble = [
+            "................",
+            "................",
+            "....DDDDDDDDD...",
+            "...DPPPPPPPPPD..",
+            "..DPWWWWWWWWPD..",
+            "..DPWWWWWWWWPD..",
+            "..DPWWWWWWWWPD..",
+            "..DPWWWWWWWWPD..",
+            "..DPWWWWWWWWPD..",
+            "..DPWWWWWWWWPD..",
+            "..DPWWWWWWWPD...",
+            "..DPPPWPPPPD....",
+            "..DDDPPDDDD.....",
+            "....DPD.........",
+            "....DD..........",
+            "................",
+        ]
+        face_rects = [
+            (15.0, 19.0, 17.3333, 21.0, (51, 16, 84)),
+            (17.3333, 17.0, 19.6667, 19.0, (51, 16, 84)),
+            (19.6667, 19.0, 22.0, 21.0, (51, 16, 84)),
+            (26.0, 19.0, 28.3333, 21.0, (51, 16, 84)),
+            (28.3333, 17.0, 30.6667, 19.0, (51, 16, 84)),
+            (30.6667, 19.0, 33.0, 21.0, (51, 16, 84)),
+            (14.0, 23.0, 18.0, 25.0, (255, 124, 164)),
+            (30.0, 23.0, 34.0, 25.0, (255, 124, 164)),
+            (21.0, 24.0, 22.0, 26.0, (51, 16, 84)),
+            (23.5, 25.0, 24.5, 26.0, (51, 16, 84)),
+            (26.0, 24.0, 27.0, 26.0, (51, 16, 84)),
+            (22.0, 26.0, 26.0, 27.0, (51, 16, 84)),
         ]
         ctx.set_antialias(cairo.ANTIALIAS_NONE)
-        px = 3.0
-        ox = -30.0
-        oy = -30.0
-        # Flat #9146FF square tile behind sprite
-        ctx.set_source_rgba(145.0 / 255.0, 70.0 / 255.0, 1.0, 1.0)
-        ctx.rectangle(ox, oy, 60.0, 60.0)
-        ctx.fill()
-        for sy, row in enumerate(sprite):
-            for sx, ch in enumerate(row):
-                if ch == "O":
-                    ctx.set_source_rgba(24.0 / 255.0, 24.0 / 255.0, 27.0 / 255.0, 1.0)
+        size = 64.0
+        ox = -32.0
+        oy = -32.0
+        cell = size / 16.0
+        u = size / 48.0
+        for gy, row in enumerate(bubble):
+            for gx, ch in enumerate(row):
+                if ch == "D":
+                    ctx.set_source_rgba(51 / 255.0, 16 / 255.0, 84 / 255.0, 1.0)
+                elif ch == "P":
+                    ctx.set_source_rgba(144 / 255.0, 71 / 255.0, 253 / 255.0, 1.0)
                 elif ch == "W":
                     ctx.set_source_rgba(1.0, 1.0, 1.0, 1.0)
                 else:
                     continue
-                ctx.rectangle(ox + sx * px, oy + sy * px, px, px)
+                ctx.rectangle(ox + gx * cell, oy + gy * cell, cell, cell)
                 ctx.fill()
+        for x0, y0, x1, y1, (cr, cg, cb) in face_rects:
+            ctx.set_source_rgba(cr / 255.0, cg / 255.0, cb / 255.0, 1.0)
+            ctx.rectangle(
+                ox + round(x0 * u),
+                oy + round(y0 * u),
+                max(1.0, round(x1 * u) - round(x0 * u)),
+                max(1.0, round(y1 * u) - round(y0 * u)),
+            )
+            ctx.fill()
     elif name == "Home":
         ctx.move_to(0, -r * 0.75)
         ctx.line_to(r * 0.78, -r * 0.05)
