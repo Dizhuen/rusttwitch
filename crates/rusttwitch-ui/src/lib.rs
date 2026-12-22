@@ -4,7 +4,7 @@ pub mod font_atlas;
 pub mod icon_atlas;
 pub mod software;
 
-use rusttwitch_core::config::AppConfig;
+use rusttwitch_core::config::{AppConfig, ChatMode};
 use rusttwitch_core::i18n::{strings, Language};
 use rusttwitch_core::models::{
     format_viewers, CategoryInfo, ChatBadge, ChatMessage, ChatSpan, StreamInfo,
@@ -72,6 +72,13 @@ pub enum FocusZone {
     PlayerOsd,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerFocus {
+    OsdBar,
+    ChatClose,
+    SettingsDrawer,
+}
+
 #[derive(Debug, Clone)]
 pub enum DrawCmd {
     RoundedRect {
@@ -136,6 +143,7 @@ pub enum HitTarget {
     SettingsRow(usize),
     PlayerOsdButton(usize),
     PlayerChatToggle,
+    PlayerSettingRow(usize),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -359,6 +367,9 @@ pub struct UiState {
     pub osd_btn_idx: usize,
     pub osd_visible: bool,
     pub osd_timer_secs: f32,
+    pub player_focus: PlayerFocus,
+    pub player_settings_open: bool,
+    pub player_settings_idx: usize,
     pub settings_idx: usize,
 
     // Data
@@ -405,6 +416,9 @@ impl Default for UiState {
             osd_btn_idx: 0,
             osd_visible: true,
             osd_timer_secs: 5.0,
+            player_focus: PlayerFocus::OsdBar,
+            player_settings_open: false,
+            player_settings_idx: 0,
             settings_idx: 0,
             top_streams: Vec::new(),
             categories: Vec::new(),
@@ -442,16 +456,18 @@ impl Default for UiState {
 }
 
 pub const KB_KEYS_EN: &[&str] = &[
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
     "q", "w", "e", "r", "t", "y", "u", "i", "o", "p",
     "a", "s", "d", "f", "g", "h", "j", "k", "l", "_",
-    "z", "x", "c", "v", "b", "n", "m", "0", "1", "2",
+    "z", "x", "c", "v", "b", "n", "m", "-", ".", "/",
     "LANG", "SPACE", "DEL", "CLEAR", "GO",
 ];
 
 pub const KB_KEYS_RU: &[&str] = &[
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
     "й", "ц", "у", "к", "е", "н", "г", "ш", "щ", "з",
     "ф", "ы", "в", "а", "п", "р", "о", "л", "д", "ж",
-    "я", "ч", "с", "м", "и", "т", "ь", "б", "ю", "х",
+    "я", "ч", "с", "м", "и", "т", "ь", "б", "ю", "э",
     "LANG", "SPACE", "DEL", "CLEAR", "GO",
 ];
 
@@ -499,6 +515,9 @@ impl UiState {
                 } else {
                     0.0
                 }
+            }
+            ActiveScreen::Settings if self.settings_idx >= 7 => {
+                ((self.settings_idx - 6) as f32) * 60.0
             }
             _ => 0.0,
         }
@@ -871,14 +890,14 @@ fn render_search_screen(
     let kh = 42.0;
     let kg = 6.0;
     for (i, &k) in keys.iter().enumerate() {
-        let (kx, ky, bw) = if i < 30 {
+        let (kx, ky, bw) = if i < 40 {
             let col = i % 10;
             let row = i / 10;
             (x + col as f32 * (kw + kg), kb_y + row as f32 * (kh + kg), kw)
         } else {
-            let act_i = i - 30;
+            let act_i = i - 40;
             let aw = 98.0;
-            (x + act_i as f32 * (aw + kg), kb_y + 3.0 * (kh + kg) + 6.0, aw)
+            (x + act_i as f32 * (aw + kg), kb_y + 4.0 * (kh + kg) + 8.0, aw)
         };
         dl.push_hit(kx, ky, bw, kh, HitTarget::SearchKey(i));
         let focused = state.focus == FocusZone::Content && !state.search_focus_results && state.search_kb_idx == i;
@@ -944,6 +963,23 @@ fn render_search_screen(
     }
 }
 
+fn font_scale_label(pct: u8, s: &rusttwitch_core::i18n::Strings) -> &str {
+    if pct <= 90 {
+        s.font_small
+    } else if pct >= 115 {
+        s.font_large
+    } else {
+        s.font_medium
+    }
+}
+
+fn chat_mode_label(mode: ChatMode, s: &rusttwitch_core::i18n::Strings) -> &str {
+    match mode {
+        ChatMode::SideBySide => s.chat_mode_side,
+        ChatMode::Overlay => s.chat_mode_overlay,
+    }
+}
+
 fn render_settings_screen(
     dl: &mut DrawList,
     x: f32,
@@ -967,32 +1003,40 @@ fn render_settings_screen(
 
     let rows: Vec<(&str, String)> = vec![
         (s.set_language, s.set_language_val.to_string()),
-        (s.set_chat_visible, if cfg.chat_visible { s.on } else { s.off }.to_string()),
-        (s.set_chat_opacity, format!("{}%", cfg.chat_opacity_pct)),
-        (s.set_animations, if cfg.animations_enabled { s.on } else { s.off }.to_string()),
         (s.set_quality, cfg.preferred_quality.clone()),
+        (s.set_chat_visible, if cfg.chat_visible { s.on } else { s.off }.to_string()),
+        (s.set_chat_mode, chat_mode_label(cfg.chat_mode, s).to_string()),
+        (s.set_chat_opacity, format!("{}%", cfg.chat_opacity_pct)),
+        (s.set_chat_font, font_scale_label(cfg.chat_font_scale_pct, s).to_string()),
+        (s.set_seventv, if cfg.seventv_enabled { s.on } else { s.off }.to_string()),
+        (s.set_low_latency, if cfg.low_latency { s.on } else { s.off }.to_string()),
+        (s.set_animations, if cfg.animations_enabled { s.on } else { s.off }.to_string()),
         (s.set_account, acc_val),
         (s.set_devmode_logs, dev_val),
     ];
 
-    let row_w = w.min(820.0);
+    let row_w = w.min(860.0);
+    let base_y = 82.0 - state.anim.scroll_y;
     for (idx, (label, val)) in rows.iter().enumerate() {
-        let ry = 88.0 + idx as f32 * 72.0;
-        dl.push_hit(x, ry, row_w, 60.0, HitTarget::SettingsRow(idx));
+        let ry = base_y + idx as f32 * 60.0;
+        if ry < 76.0 || ry + 52.0 > LOGICAL_H - 42.0 {
+            continue;
+        }
+        dl.push_hit(x, ry, row_w, 52.0, HitTarget::SettingsRow(idx));
         let focused = state.focus == FocusZone::Content && state.settings_idx == idx;
         dl.stroked_rect(
             x,
             ry,
             row_w,
-            60.0,
-            12.0,
+            52.0,
+            11.0,
             if focused { theme::BG_CARD_FOCUS } else { theme::BG_CARD },
             if focused { theme::ACCENT_LIGHT } else { theme::BORDER_SUBTLE },
             if focused { 2.5 } else { 1.0 },
         );
-        dl.text(*label, x + 22.0, ry + 19.0, 18.0, theme::TEXT_PRIMARY, true);
-        let vw = measure_text(val, 17.0, true);
-        dl.text(val, x + row_w - vw - 22.0, ry + 20.0, 17.0, theme::ACCENT_LIGHT, true);
+        dl.text(*label, x + 22.0, ry + 15.0, 17.0, theme::TEXT_PRIMARY, true);
+        let vw = measure_text(val, 16.0, true);
+        dl.text(val, x + row_w - vw - 22.0, ry + 16.0, 16.0, theme::ACCENT_LIGHT, true);
     }
 }
 
@@ -1009,44 +1053,68 @@ fn render_player_screen(
     } else {
         0.0
     };
-    let video_w = (LOGICAL_W - chat_w).clamp(800.0, LOGICAL_W);
+    let osd_area_w = (LOGICAL_W - chat_w).clamp(800.0, LOGICAL_W);
 
-    // On desktop Xvfb/SDL2, render decoded live video frame texture inside video area.
-    // On LG webOS 3.5 hardware, leave alpha=0 so Starfish video plane shines through!
+    // On desktop Xvfb/SDL2, render decoded live video frame matching the exact webOS AcbAPI mode:
+    // - SideBySide: exact 16:9 centered on left beside chat (no cropping, no covering!)
+    // - Overlay: full 1280x720 behind translucent chat
     if state.has_desktop_video_frame {
-        dl.image("__video_frame__", 0.0, 0.0, video_w, LOGICAL_H, 0.0);
+        if cfg.chat_mode == ChatMode::SideBySide && chat_w > 8.0 {
+            let vw = (LOGICAL_W - chat_w).max(640.0);
+            let vh = (vw * 9.0 / 16.0).min(LOGICAL_H);
+            let vy = ((LOGICAL_H - vh) * 0.5).max(0.0);
+            dl.image("__video_frame__", 0.0, vy, vw, vh, 0.0);
+        } else {
+            dl.image("__video_frame__", 0.0, 0.0, LOGICAL_W, LOGICAL_H, 0.0);
+        }
     }
 
-    // Live IRCv3 + 7TV Chat Sidebar (animated hide/show)
+    // Live IRCv3 + 7TV Chat Sidebar (animated hide/show, hidden behind Settings Drawer when open)
     if chat_w > 8.0 {
-        let alpha = ((cfg.chat_opacity_pct as f32 / 100.0) * 255.0).clamp(90.0, 255.0) as u8;
+        let alpha = if cfg.chat_mode == ChatMode::SideBySide {
+            248u8
+        } else {
+            ((cfg.chat_opacity_pct as f32 / 100.0) * 255.0).clamp(90.0, 255.0) as u8
+        };
         let cx = LOGICAL_W - chat_w;
         dl.rect(cx, 0.0, chat_w, LOGICAL_H, 0.0, [18, 18, 22, alpha]);
         dl.rect(cx, 0.0, 1.0, LOGICAL_H, 0.0, theme::BORDER_SUBTLE);
 
-        // Chat header with 7TV count + clickable Hide Chat chip
+        // Chat header with 7TV count + D-pad & Magic Remote reachable Hide Chat button
         dl.rect(
             cx + 1.0,
             0.0,
             chat_w - 1.0,
             48.0,
             0.0,
-            [24, 24, 30, alpha.saturating_add(20)],
+            [24, 24, 30, alpha.saturating_add(16)],
         );
         dl.icon(IconKind::Chat, cx + 14.0, 12.0, 22.0, theme::ACCENT_LIGHT);
         dl.text(s.chat_title, cx + 44.0, 14.0, 17.0, theme::WHITE, true);
 
-        // Clickable close/hide chat button on right edge of header
         let close_x = cx + chat_w - 38.0;
-        dl.rect(close_x, 10.0, 28.0, 28.0, 6.0, [44, 44, 54, 230]);
-        dl.text("x", close_x + 9.0, 14.0, 16.0, theme::TEXT_PRIMARY, true);
-        dl.push_hit(close_x - 4.0, 6.0, 36.0, 36.0, HitTarget::PlayerChatToggle);
+        let close_focused =
+            state.osd_visible && !state.player_settings_open && state.player_focus == PlayerFocus::ChatClose;
+        dl.stroked_rect(
+            close_x,
+            10.0,
+            28.0,
+            28.0,
+            6.0,
+            if close_focused { theme::ACCENT } else { [44, 44, 54, 230] },
+            if close_focused { theme::ACCENT_LIGHT } else { theme::BORDER_SUBTLE },
+            if close_focused { 2.5 } else { 1.0 },
+        );
+        dl.text("x", close_x + 9.0, 14.0, 16.0, theme::WHITE, true);
+        if !state.player_settings_open {
+            dl.push_hit(close_x - 4.0, 6.0, 36.0, 36.0, HitTarget::PlayerChatToggle);
+        }
 
         let sub = if state.chat_connected {
-            if state.seventv_emote_count > 0 {
+            if cfg.seventv_enabled && state.seventv_emote_count > 0 {
                 format!("7TV: {}", state.seventv_emote_count)
             } else {
-                "IRCv3".to_string()
+                s.chat_connected.to_string()
             }
         } else {
             s.chat_connecting.to_string()
@@ -1061,11 +1129,14 @@ fn render_player_screen(
             false,
         );
 
-        // Render newest messages bottom-up with colored badge icons + inline 7TV/Twitch emotes
+        // Render newest messages bottom-up with scaled font + colored badge icons + 7TV/Twitch emotes
+        let scale = (cfg.chat_font_scale_pct as f32 / 100.0).clamp(0.85, 1.25);
+        let font_sz = 14.5 * scale;
+        let line_h = (24.0 * scale).round();
+        let emote_sz = (22.0 * scale).round();
         let mut y = LOGICAL_H - 18.0;
         let pad_x = cx + 12.0;
         let max_line_w = (chat_w - 24.0).max(120.0);
-        let line_h = 24.0;
 
         for msg in state.chat_messages.iter().rev() {
             if y < 60.0 {
@@ -1088,16 +1159,16 @@ fn render_player_screen(
                         }
                         ChatDrawItem::Author(name) => {
                             let col = [msg.color_rgb[0], msg.color_rgb[1], msg.color_rgb[2], 255];
-                            dl.text(name, cur_x, ly + 2.0, 14.5, col, true);
-                            cur_x += measure_text(name, 14.5, true) + 4.0;
+                            dl.text(name, cur_x, ly + 2.0, font_sz, col, true);
+                            cur_x += measure_text(name, font_sz, true) + 4.0;
                         }
                         ChatDrawItem::Word(w) => {
-                            dl.text(w, cur_x, ly + 2.0, 14.5, theme::TEXT_PRIMARY, false);
-                            cur_x += measure_text(w, 14.5, false) + 4.0;
+                            dl.text(w, cur_x, ly + 2.0, font_sz, theme::TEXT_PRIMARY, false);
+                            cur_x += measure_text(w, font_sz, false) + 4.0;
                         }
                         ChatDrawItem::Emote { url, .. } => {
-                            dl.image(url, cur_x, ly - 1.0, 22.0, 22.0, 2.0);
-                            cur_x += 26.0;
+                            dl.image(url, cur_x, ly - 1.0, emote_sz, emote_sz, 2.0);
+                            cur_x += emote_sz + 4.0;
                         }
                     }
                 }
@@ -1111,7 +1182,7 @@ fn render_player_screen(
         dl.gradient(
             0.0,
             0.0,
-            video_w,
+            osd_area_w,
             118.0,
             0.0,
             [14, 14, 16, (osd_a as u16 * 225 / 255) as u8],
@@ -1141,7 +1212,7 @@ fn render_player_screen(
                 15.0,
                 [191, 148, 255, osd_a],
                 false,
-                video_w - 130.0,
+                osd_area_w - 130.0,
             );
             dl.text_clipped(
                 &st.title,
@@ -1150,15 +1221,15 @@ fn render_player_screen(
                 16.0,
                 [239, 239, 241, osd_a],
                 false,
-                video_w - 48.0,
+                osd_area_w - 48.0,
             );
         }
 
-        // Bottom OSD controls
+        // Bottom OSD controls: Play/Pause, Chat Toggle, Twitch Settings Drawer, Refresh, Back
         dl.gradient(
             0.0,
             LOGICAL_H - 126.0,
-            video_w,
+            osd_area_w,
             126.0,
             0.0,
             [14, 14, 16, 0],
@@ -1179,7 +1250,7 @@ fn render_player_screen(
                 s.btn_play_pause,
             ),
             (IconKind::Chat, chat_btn_label.as_str()),
-            (IconKind::Quality, state.player_quality_label.as_str()),
+            (IconKind::Settings, s.btn_settings),
             (IconKind::Refresh, s.btn_refresh),
             (IconKind::Back, s.btn_back),
         ];
@@ -1187,7 +1258,9 @@ fn render_player_screen(
         let by = LOGICAL_H - 72.0;
         for (i, (icon, label)) in btns.iter().enumerate() {
             let bw = (measure_text(label, 15.0, true) + 56.0).max(112.0);
-            let focused = state.osd_btn_idx == i;
+            let focused = !state.player_settings_open
+                && state.player_focus == PlayerFocus::OsdBar
+                && state.osd_btn_idx == i;
             let fill = if focused {
                 [145, 70, 255, osd_a]
             } else {
@@ -1209,7 +1282,9 @@ fn render_player_screen(
             );
             dl.icon(*icon, bx + 12.0, by + 11.0, 22.0, [255, 255, 255, osd_a]);
             dl.text(*label, bx + 40.0, by + 13.0, 15.0, [255, 255, 255, osd_a], true);
-            dl.push_hit(bx, by, bw, 44.0, HitTarget::PlayerOsdButton(i));
+            if !state.player_settings_open {
+                dl.push_hit(bx, by, bw, 44.0, HitTarget::PlayerOsdButton(i));
+            }
             bx += bw + 12.0;
         }
 
@@ -1222,6 +1297,46 @@ fn render_player_screen(
                 [173, 173, 184, osd_a],
                 false,
             );
+        }
+    }
+
+    // Real Twitch-style In-Player Settings Drawer (opened via "Настройки" button)
+    if state.player_settings_open {
+        let dw = 420.0;
+        let dx = LOGICAL_W - dw;
+        dl.rect(dx, 0.0, dw, LOGICAL_H, 0.0, [16, 16, 20, 246]);
+        dl.rect(dx, 0.0, 2.0, LOGICAL_H, 0.0, theme::ACCENT);
+        dl.icon(IconKind::Settings, dx + 22.0, 24.0, 24.0, theme::ACCENT_LIGHT);
+        dl.text(s.btn_settings, dx + 56.0, 24.0, 22.0, theme::WHITE, true);
+
+        let rows: Vec<(&str, String)> = vec![
+            (s.set_quality, state.player_quality_label.clone()),
+            (s.set_chat_visible, if cfg.chat_visible { s.on } else { s.off }.to_string()),
+            (s.set_chat_mode, chat_mode_label(cfg.chat_mode, s).to_string()),
+            (s.set_chat_opacity, format!("{}%", cfg.chat_opacity_pct)),
+            (s.set_chat_font, font_scale_label(cfg.chat_font_scale_pct, s).to_string()),
+            (s.set_seventv, if cfg.seventv_enabled { s.on } else { s.off }.to_string()),
+            (s.set_low_latency, if cfg.low_latency { s.on } else { s.off }.to_string()),
+            (s.set_language, s.set_language_val.to_string()),
+        ];
+
+        for (idx, (label, val)) in rows.iter().enumerate() {
+            let ry = 76.0 + idx as f32 * 64.0;
+            let focused = state.player_settings_idx == idx;
+            dl.push_hit(dx + 16.0, ry, dw - 32.0, 54.0, HitTarget::PlayerSettingRow(idx));
+            dl.stroked_rect(
+                dx + 16.0,
+                ry,
+                dw - 32.0,
+                54.0,
+                10.0,
+                if focused { theme::BG_CARD_FOCUS } else { theme::BG_CARD },
+                if focused { theme::ACCENT_LIGHT } else { theme::BORDER_SUBTLE },
+                if focused { 2.5 } else { 1.0 },
+            );
+            dl.text(*label, dx + 30.0, ry + 17.0, 16.0, theme::TEXT_PRIMARY, true);
+            let vw = measure_text(val, 15.0, true);
+            dl.text(val, dx + dw - 30.0 - vw, ry + 18.0, 15.0, theme::ACCENT_LIGHT, true);
         }
     }
 }

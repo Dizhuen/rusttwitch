@@ -27,7 +27,7 @@ pub enum ChatToken {
 impl SevenTvEmoteSet {
     pub fn fetch_global(http: &dyn HttpClient) -> Self {
         let mut set = Self::default();
-        let req = HttpRequest::get("https://7tv.io/v3/emote-sets/global").with_timeout_ms(6_000);
+        let req = HttpRequest::get("https://7tv.io/v3/emote-sets/global").with_timeout_ms(4_500);
         if let Ok(resp) = http.execute(&req) {
             if resp.status == 200 {
                 if let Ok(txt) = resp.text() {
@@ -45,7 +45,7 @@ impl SevenTvEmoteSet {
             return;
         }
         let url = format!("https://7tv.io/v3/users/twitch/{twitch_user_id}");
-        let req = HttpRequest::get(url).with_timeout_ms(6_000);
+        let req = HttpRequest::get(url).with_timeout_ms(4_500);
         if let Ok(resp) = http.execute(&req) {
             if resp.status == 200 {
                 if let Ok(txt) = resp.text() {
@@ -92,28 +92,46 @@ impl SevenTvEmoteSet {
             } else {
                 format!("https://cdn.7tv.app/emote/{id}")
             };
+
+            // LG webOS 3.5 lacks libwebp.so! 7TV always provides 1x.png/2x.png for static
+            // emotes and 1x.gif/2x.gif for animated emotes — prefer PNG/GIF so 100% of 7TV
+            // emotes decode natively in pure Rust with zero external libraries.
             let mut has_1x_png = false;
             let mut has_2x_png = false;
+            let mut has_1x_gif = false;
+            let mut has_2x_gif = false;
             if let Some(files) = item.path(&["data", "host", "files"]).and_then(|v| v.as_array()) {
                 for f in files {
                     if let Some(fname) = f.get("name").and_then(|v| v.as_str()) {
-                        if fname == "1x.png" {
-                            has_1x_png = true;
-                        } else if fname == "2x.png" {
-                            has_2x_png = true;
+                        match fname {
+                            "1x.png" => has_1x_png = true,
+                            "2x.png" => has_2x_png = true,
+                            "1x.gif" => has_1x_gif = true,
+                            "2x.gif" => has_2x_gif = true,
+                            _ => {}
                         }
                     }
                 }
             }
             let url_1x = if has_1x_png {
                 format!("{base}/1x.png")
+            } else if has_1x_gif {
+                format!("{base}/1x.gif")
             } else if has_2x_png {
                 format!("{base}/2x.png")
+            } else if has_2x_gif {
+                format!("{base}/2x.gif")
             } else {
                 format!("{base}/1x.webp")
             };
             let url_2x = if has_2x_png {
                 format!("{base}/2x.png")
+            } else if has_2x_gif {
+                format!("{base}/2x.gif")
+            } else if has_1x_png {
+                format!("{base}/1x.png")
+            } else if has_1x_gif {
+                format!("{base}/1x.gif")
             } else {
                 format!("{base}/2x.webp")
             };
@@ -215,8 +233,8 @@ mod tests {
             EmoteDef {
                 id: "1".to_string(),
                 name: "KEKW".to_string(),
-                url_1x: "https://cdn.7tv.app/emote/1/1x.webp".to_string(),
-                url_2x: "https://cdn.7tv.app/emote/1/2x.webp".to_string(),
+                url_1x: "https://cdn.7tv.app/emote/1/1x.png".to_string(),
+                url_2x: "https://cdn.7tv.app/emote/1/2x.png".to_string(),
                 zero_width: false,
                 animated: false,
             },
@@ -226,10 +244,10 @@ mod tests {
             EmoteDef {
                 id: "2".to_string(),
                 name: "cvHazmat".to_string(),
-                url_1x: "https://cdn.7tv.app/emote/2/1x.webp".to_string(),
-                url_2x: "https://cdn.7tv.app/emote/2/2x.webp".to_string(),
+                url_1x: "https://cdn.7tv.app/emote/2/1x.gif".to_string(),
+                url_2x: "https://cdn.7tv.app/emote/2/2x.gif".to_string(),
                 zero_width: true,
-                animated: false,
+                animated: true,
             },
         );
 

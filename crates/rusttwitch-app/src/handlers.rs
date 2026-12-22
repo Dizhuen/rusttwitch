@@ -1,9 +1,12 @@
-//! Background workers: 2-worker ThumbnailLoader, Live HLS+Starfish/Desktop player, and IRCv3+7TV chat.
+//! Background workers:
+//! - 2-worker Thumbnail & Emote Loader (24 MB disk cache)
+//! - Decoupled 2-thread Zero-Stutter HLS Prefetcher + Dedicated 8ms Starfish Feeder
+//! - Live WSS IRCv3 Chat with non-blocking 7TV global + channel emote hot-loading
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -149,6 +152,9 @@ impl ThumbnailLoader {
         if let Ok(mut q) = lock.lock() {
             q.clear();
         }
+        if let Ok(mut inf) = self.in_flight.lock() {
+            inf.clear();
+        }
     }
 }
 
@@ -162,55 +168,98 @@ impl Drop for ThumbnailLoader {
     }
 }
 
-/// Active live stream session (HLS fetcher + Starfish/Desktop decoder + IRCv3 + 7TV).
+/// Demuxed segment payload sent from HLS Prefetcher Thread -> Dedicated Starfish Feeder Thread.
+struct SegmentBatch {
+    reset_decoder: bool,
+    width: u32,
+    height: u32,
+    fps: f32,
+    audio_sample_rate: u32,
+    audio_channels: u32,
+    samples: Vec<EsSample>,
+}
+
+/// Active live stream session (Decoupled HLS Prefetcher + 8ms Starfish Feeder + IRCv3 + 7TV).
 pub struct ActivePlayback {
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    video_area: Arc<Mutex<(i32, i32, i32, i32)>>,
+    area_dirty: Arc<AtomicBool>,
     hls_handle: Option<JoinHandle<()>>,
+    feeder_handle: Option<JoinHandle<()>>,
     irc_handle: Option<JoinHandle<()>>,
 }
 
 impl ActivePlayback {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         http: Arc<dyn HttpClient>,
         stream: StreamInfo,
         preferred_quality: String,
+        initial_area: (i32, i32, i32, i32),
+        seventv_enabled: bool,
+        low_latency: bool,
         tx: mpsc::Sender<AsyncMsg>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
+        let video_area = Arc::new(Mutex::new(initial_area));
+        let area_dirty = Arc::new(AtomicBool::new(false));
 
-        // 1. Spawn live HLS + Starfish (webOS) / DesktopFfmpegDecoder (host) thread
+        let use_starfish = StarfishSession::is_available();
+        let (batch_tx, batch_rx) = mpsc::sync_channel::<SegmentBatch>(6);
+
+        // 1. Dedicated HLS Prefetcher + Demuxer thread (never blocks on Starfish!)
         let stop_hls = Arc::clone(&stop);
         let paused_hls = Arc::clone(&paused);
         let http_hls = Arc::clone(&http);
         let tx_hls = tx.clone();
         let login = stream.login.clone();
         let hls_handle = thread::spawn(move || {
-            run_live_hls_worker(
+            run_hls_prefetch_worker(
                 http_hls,
                 login,
                 preferred_quality,
+                low_latency,
+                use_starfish,
                 stop_hls,
                 paused_hls,
+                batch_tx,
                 tx_hls,
             );
         });
 
-        // 2. Spawn live IRCv3 + 7TV thread (using zero-ring TlsTcpStream)
+        // 2. Dedicated 8ms Starfish Hardware Feeder thread (never blocks on HTTP!)
+        let feeder_handle = if use_starfish {
+            let stop_f = Arc::clone(&stop);
+            let paused_f = Arc::clone(&paused);
+            let area_f = Arc::clone(&video_area);
+            let dirty_f = Arc::clone(&area_dirty);
+            Some(thread::spawn(move || {
+                run_starfish_feeder_worker(stop_f, paused_f, area_f, dirty_f, batch_rx);
+            }))
+        } else {
+            drop(batch_rx);
+            None
+        };
+
+        // 3. Live IRCv3 + non-blocking 7TV thread
         let stop_irc = Arc::clone(&stop);
         let http_irc = Arc::clone(&http);
         let tx_irc = tx;
         let ch_login = stream.login.clone();
         let ch_id = stream.broadcaster_id.clone();
         let irc_handle = thread::spawn(move || {
-            run_live_irc_worker(http_irc, ch_login, ch_id, stop_irc, tx_irc);
+            run_live_irc_worker(http_irc, ch_login, ch_id, seventv_enabled, stop_irc, tx_irc);
         });
 
         Self {
             stop,
             paused,
+            video_area,
+            area_dirty,
             hls_handle: Some(hls_handle),
+            feeder_handle,
             irc_handle: Some(irc_handle),
         }
     }
@@ -218,11 +267,24 @@ impl ActivePlayback {
     pub fn set_paused(&self, p: bool) {
         self.paused.store(p, Ordering::Relaxed);
     }
+
+    /// Updates the Starfish hardware video plane rectangle live (without reopening Starfish).
+    pub fn set_video_area(&self, x: i32, y: i32, w: i32, h: i32) {
+        if let Ok(mut g) = self.video_area.lock() {
+            if *g != (x, y, w, h) {
+                *g = (x, y, w, h);
+                self.area_dirty.store(true, Ordering::Release);
+            }
+        }
+    }
 }
 
 impl Drop for ActivePlayback {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.feeder_handle.take() {
+            let _ = h.join();
+        }
         if let Some(h) = self.hls_handle.take() {
             let _ = h.join();
         }
@@ -232,12 +294,16 @@ impl Drop for ActivePlayback {
     }
 }
 
-fn run_live_hls_worker(
+#[allow(clippy::too_many_arguments)]
+fn run_hls_prefetch_worker(
     http: Arc<dyn HttpClient>,
     login: String,
     preferred_quality: String,
+    low_latency: bool,
+    use_starfish: bool,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    batch_tx: mpsc::SyncSender<SegmentBatch>,
     tx: mpsc::Sender<AsyncMsg>,
 ) {
     let _ = tx.send(AsyncMsg::PlayerStatus(format!("Usher token: {login}...")));
@@ -277,6 +343,12 @@ fn run_live_hls_worker(
         }
     };
 
+    // Pass ACTUAL stream dimensions (clamped only to >=320x180) so webOS Starfish & AcbAPI
+    // scale 360p/480p/720p/1080p cleanly to 100% fullscreen without shrinking!
+    let stream_w = selected.width.max(320);
+    let stream_h = selected.height.max(180);
+    let stream_fps = selected.fps.max(24.0);
+
     let names: Vec<String> = variants.iter().map(|v| v.name.clone()).collect();
     let _ = tx.send(AsyncMsg::PlayerQualities(names, selected.name.clone()));
     let _ = tx.send(AsyncMsg::PlayerStatus(format!("LIVE • {}", selected.name)));
@@ -284,14 +356,11 @@ fn run_live_hls_worker(
         "INFO",
         "player",
         &format!(
-            "Selected variant {} ({}x{}@{:.0}) for {}",
-            selected.name, selected.width, selected.height, selected.fps, login
+            "Selected variant {} ({}x{}@{:.0}) for {} (use_starfish={})",
+            selected.name, stream_w, stream_h, stream_fps, login, use_starfish
         ),
     );
 
-    let use_starfish = StarfishSession::is_available();
-    let mut starfish: Option<StarfishSession> = None;
-    logger::log_line("INFO", "player", &format!("use_starfish={use_starfish}"));
     let desktop_dec = if !use_starfish {
         DesktopFfmpegDecoder::spawn()
     } else {
@@ -301,29 +370,13 @@ fn run_live_hls_worker(
     let mut demux = LiveTsDemuxer::new();
     let mut fmp4_demux = LiveFmp4Demuxer::new();
     let mut loaded_map_uri: Option<String> = None;
-    let mut samples: Vec<EsSample> = Vec::new();
-    let mut v_queue: VecDeque<EsSample> = VecDeque::new();
-    let mut a_queue: VecDeque<EsSample> = VecDeque::new();
-    let mut wait_for_idr = true;
+    let mut pending_reset = false;
     let mut last_seq: Option<u64> = None;
-    let mut last_play_retry = Instant::now();
-    let mut last_paused = false;
     let mut logged_first_frame = false;
 
     while !stop.load(Ordering::Relaxed) {
-        let is_paused = paused.load(Ordering::Relaxed);
-        if is_paused != last_paused {
-            last_paused = is_paused;
-            if let Some(sf) = starfish.as_mut() {
-                if is_paused {
-                    sf.pause();
-                } else {
-                    sf.play();
-                }
-            }
-        }
-        if is_paused {
-            thread::sleep(Duration::from_millis(25));
+        if paused.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(30));
             continue;
         }
 
@@ -334,11 +387,11 @@ fn run_live_hls_worker(
                     if r.status == 403 || r.status == 410 {
                         http.reset_connections();
                     }
-                    thread::sleep(Duration::from_millis(800));
+                    thread::sleep(Duration::from_millis(500));
                     continue;
                 }
                 Err(_) => {
-                    thread::sleep(Duration::from_millis(800));
+                    thread::sleep(Duration::from_millis(500));
                     continue;
                 }
             };
@@ -365,13 +418,8 @@ fn run_live_hls_worker(
                             ),
                         );
                         if is_transition {
-                            // Ad -> live (or mid-roll) init segment change: drop old Starfish
-                            // session and rebase PTS so new SPS/PPS & timescale decode cleanly.
-                            v_queue.clear();
-                            a_queue.clear();
                             fmp4_demux.reset_timeline();
-                            starfish = None;
-                            wait_for_idr = true;
+                            pending_reset = true;
                         }
                         if let Some(dec) = &desktop_dec {
                             dec.push_ts_chunk(resp.body);
@@ -382,13 +430,14 @@ fn run_live_hls_worker(
             }
         }
         if pl.segments.is_empty() {
-            thread::sleep(Duration::from_millis(500));
+            thread::sleep(Duration::from_millis(350));
             continue;
         }
 
-        // Start near live edge on first join (last 2 segments) for low latency.
+        // Join near live edge: 2 segments (low latency) or 4 segments (extra smooth buffer).
+        let edge_keep = if low_latency { 2 } else { 4 };
         let start_idx = if last_seq.is_none() {
-            pl.segments.len().saturating_sub(2)
+            pl.segments.len().saturating_sub(edge_keep)
         } else {
             0
         };
@@ -428,18 +477,12 @@ fn run_live_hls_worker(
             }
 
             if use_starfish {
-                samples.clear();
+                let mut samples = Vec::with_capacity(256);
                 let is_ts = seg_bytes.first().copied() == Some(0x47);
-                if seg.discontinuity && starfish.is_some() {
-                    logger::log_line(
-                        "INFO",
-                        "player",
-                        "HLS #EXT-X-DISCONTINUITY — resetting Starfish session & waiting for IDR",
-                    );
-                    v_queue.clear();
-                    a_queue.clear();
-                    starfish = None;
-                    wait_for_idr = true;
+                let mut reset = pending_reset;
+                pending_reset = false;
+                if seg.discontinuity {
+                    reset = true;
                     if is_ts {
                         demux.on_discontinuity(&mut samples);
                         samples.clear();
@@ -455,105 +498,42 @@ fn run_live_hls_worker(
                     fmp4_demux.parse_segment(&seg_bytes, &mut samples);
                 }
 
-                for s in samples.drain(..) {
-                    match s.kind {
-                        EsKind::VideoH264 => {
-                            if wait_for_idr {
-                                if !s.is_keyframe {
-                                    continue;
-                                }
-                                wait_for_idr = false;
-                            }
-                            if v_queue.len() < 480 {
-                                v_queue.push_back(s);
-                            }
-                        }
-                        EsKind::AudioAac => {
-                            if !wait_for_idr && a_queue.len() < 900 {
-                                a_queue.push_back(s);
-                            }
-                        }
-                    }
-                }
-
-                let (sr, ch) = if is_ts {
-                    (demux.audio_sample_rate, demux.audio_channels)
-                } else {
-                    (fmp4_demux.audio_sample_rate, fmp4_demux.audio_channels)
-                };
-
-                // Open Starfish ONLY once we have an IDR video frame ready, and ALWAYS lock
-                // AcbAPI display window to 1920x1080 fullscreen so quality switches never shrink/shift.
-                if starfish.is_none() && !wait_for_idr && !v_queue.is_empty() {
-                    if let Ok(sf) = StarfishSession::open(
-                        "org.rusttwitch.app",
-                        selected.width.max(1280),
-                        selected.height.max(720),
-                        selected.fps.max(30.0),
-                        sr,
-                        ch,
-                        1920,
-                        1080,
-                    ) {
-                        starfish = Some(sf);
-                    }
-                }
-
-                // Drain queues into Starfish with BufferFull backpressure & error recovery
-                let mut need_reopen = false;
-                if let Some(sf) = starfish.as_mut() {
-                    let drain_deadline = Instant::now() + Duration::from_millis(1200);
-                    while (!v_queue.is_empty() || !a_queue.is_empty())
-                        && !stop.load(Ordering::Relaxed)
-                        && Instant::now() < drain_deadline
-                    {
-                        sf.poll_display();
-                        if sf.error_count() > 0 {
-                            logger::log_line(
-                                "WARN",
-                                "player",
-                                "Starfish decoder reported error — scheduling clean reopen",
-                            );
-                            need_reopen = true;
+                if !samples.is_empty() || reset {
+                    let (sr, ch) = if is_ts {
+                        (demux.audio_sample_rate, demux.audio_channels)
+                    } else {
+                        (fmp4_demux.audio_sample_rate, fmp4_demux.audio_channels)
+                    };
+                    let mut batch = SegmentBatch {
+                        reset_decoder: reset,
+                        width: stream_w,
+                        height: stream_h,
+                        fps: stream_fps,
+                        audio_sample_rate: sr,
+                        audio_channels: ch,
+                        samples,
+                    };
+                    // Non-blocking retry send so we always respect `stop` immediately
+                    loop {
+                        if stop.load(Ordering::Relaxed) {
                             break;
                         }
-                        if !sf.is_playing()
-                            && last_play_retry.elapsed() > Duration::from_millis(250)
-                        {
-                            sf.play();
-                            last_play_retry = Instant::now();
-                        }
-                        let mut made_progress = false;
-                        if let Some(front) = v_queue.front() {
-                            if let Ok(true) = sf.feed_packet(&front.data, front.pts_ns, true) {
-                                v_queue.pop_front();
-                                made_progress = true;
+                        match batch_tx.try_send(batch) {
+                            Ok(()) => break,
+                            Err(mpsc::TrySendError::Full(b)) => {
+                                batch = b;
+                                thread::sleep(Duration::from_millis(15));
                             }
-                        }
-                        if let Some(front) = a_queue.front() {
-                            if let Ok(true) = sf.feed_packet(&front.data, front.pts_ns, false) {
-                                a_queue.pop_front();
-                                made_progress = true;
-                            }
-                        }
-                        if !made_progress {
-                            thread::sleep(Duration::from_millis(8));
+                            Err(mpsc::TrySendError::Disconnected(_)) => return,
                         }
                     }
-                }
-                if need_reopen {
-                    v_queue.clear();
-                    a_queue.clear();
-                    fmp4_demux.reset_timeline();
-                    starfish = None;
-                    wait_for_idr = true;
                 }
             }
         }
 
-        // Poll decoded desktop frames while waiting for next playlist tick
-        let sleep_ms = if fetched_any { 350 } else { 700 };
-        let steps = sleep_ms / 50;
+        // Short poll cadence so new 2s HLS segments are fetched immediately without starving Starfish.
+        let sleep_ms = if fetched_any { 200 } else { 400 };
+        let steps = sleep_ms / 40;
         for _ in 0..steps {
             if stop.load(Ordering::Relaxed) {
                 break;
@@ -571,27 +551,220 @@ fn run_live_hls_worker(
                     let _ = tx.send(AsyncMsg::VideoFrame(frame));
                 }
             }
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(Duration::from_millis(40));
         }
     }
 
-    drop(starfish);
     drop(desktop_dec);
+}
+
+/// Dedicated 8ms Starfish hardware feeder thread — zero HTTP blocking, audio-first draining,
+/// live `AcbAPI_setDisplayWindow` updates, and automatic discontinuity/error recovery.
+fn run_starfish_feeder_worker(
+    stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    video_area: Arc<Mutex<(i32, i32, i32, i32)>>,
+    area_dirty: Arc<AtomicBool>,
+    batch_rx: mpsc::Receiver<SegmentBatch>,
+) {
+    let mut starfish: Option<StarfishSession> = None;
+    let mut v_queue: VecDeque<EsSample> = VecDeque::with_capacity(600);
+    let mut a_queue: VecDeque<EsSample> = VecDeque::with_capacity(1200);
+    let mut wait_for_idr = true;
+    let mut last_paused = false;
+    let mut last_play_retry = Instant::now();
+    let mut stream_meta: Option<(u32, u32, f32, u32, u32)> = None;
+
+    while !stop.load(Ordering::Relaxed) {
+        // 1. Handle pause/resume state
+        let is_paused = paused.load(Ordering::Relaxed);
+        if is_paused != last_paused {
+            last_paused = is_paused;
+            if let Some(sf) = starfish.as_mut() {
+                if is_paused {
+                    sf.pause();
+                } else {
+                    sf.play();
+                }
+            }
+        }
+
+        // 2. Apply live AcbAPI display window updates (Chat Overlay <-> Side-by-Side / Hide)
+        if area_dirty.swap(false, Ordering::AcqRel) {
+            if let Some(sf) = starfish.as_mut() {
+                if let Ok(a) = video_area.lock() {
+                    sf.set_display_window(a.0, a.1, a.2, a.3);
+                }
+            }
+        }
+
+        // 3. Drain all prefetched demuxed batches non-blockingly into local packet queues
+        loop {
+            match batch_rx.try_recv() {
+                Ok(batch) => {
+                    stream_meta = Some((
+                        batch.width,
+                        batch.height,
+                        batch.fps,
+                        batch.audio_sample_rate,
+                        batch.audio_channels,
+                    ));
+                    if batch.reset_decoder && starfish.is_some() {
+                        logger::log_line(
+                            "INFO",
+                            "player",
+                            "Discontinuity / init change — cleanly reopening Starfish & waiting for IDR",
+                        );
+                        v_queue.clear();
+                        a_queue.clear();
+                        starfish = None;
+                        wait_for_idr = true;
+                    }
+                    for s in batch.samples {
+                        match s.kind {
+                            EsKind::VideoH264 => {
+                                if wait_for_idr {
+                                    if !s.is_keyframe {
+                                        continue;
+                                    }
+                                    wait_for_idr = false;
+                                }
+                                if v_queue.len() < 600 {
+                                    v_queue.push_back(s);
+                                }
+                            }
+                            EsKind::AudioAac => {
+                                if !wait_for_idr && a_queue.len() < 1200 {
+                                    a_queue.push_back(s);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    drop(starfish);
+                    return;
+                }
+            }
+        }
+
+        if is_paused {
+            if let Some(sf) = starfish.as_mut() {
+                sf.poll_display();
+            }
+            thread::sleep(Duration::from_millis(25));
+            continue;
+        }
+
+        // 4. Open Starfish once an IDR keyframe is queued, using ACTUAL stream resolution + area
+        if starfish.is_none() && !wait_for_idr && !v_queue.is_empty() {
+            if let Some((w, h, fps, sr, ch)) = stream_meta {
+                let area = video_area
+                    .lock()
+                    .map(|g| *g)
+                    .unwrap_or((0, 0, 1920, 1080));
+                if let Ok(sf) = StarfishSession::open(
+                    "org.rusttwitch.app",
+                    w,
+                    h,
+                    fps,
+                    sr,
+                    ch,
+                    area,
+                ) {
+                    starfish = Some(sf);
+                    last_play_retry = Instant::now();
+                }
+            }
+        }
+
+        // 5. Continuous 8ms Starfish feed tick: poll_display + audio-first drain + video drain
+        let mut need_reopen = false;
+        if let Some(sf) = starfish.as_mut() {
+            sf.poll_display();
+            if sf.error_count() > 0 {
+                logger::log_line("WARN", "player", "Starfish decoder error — reopening session");
+                need_reopen = true;
+            } else {
+                if !sf.is_playing() && last_play_retry.elapsed() > Duration::from_millis(250) {
+                    sf.play();
+                    last_play_retry = Instant::now();
+                }
+                // Drain ALL ready audio packets first (RustTube proven zero-stutter order)
+                while let Some(front) = a_queue.front() {
+                    match sf.feed_packet(&front.data, front.pts_ns, false) {
+                        Ok(true) => {
+                            a_queue.pop_front();
+                        }
+                        _ => break,
+                    }
+                }
+                // Then drain video packets until hardware buffer reports BufferFull
+                while let Some(front) = v_queue.front() {
+                    match sf.feed_packet(&front.data, front.pts_ns, true) {
+                        Ok(true) => {
+                            v_queue.pop_front();
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+
+        if need_reopen {
+            v_queue.clear();
+            a_queue.clear();
+            starfish = None;
+            wait_for_idr = true;
+        }
+
+        thread::sleep(Duration::from_millis(8));
+    }
+
+    drop(starfish);
 }
 
 fn run_live_irc_worker(
     http: Arc<dyn HttpClient>,
     channel_login: String,
     broadcaster_id: String,
+    seventv_enabled: bool,
     stop: Arc<AtomicBool>,
     tx: mpsc::Sender<AsyncMsg>,
 ) {
-    // Load 7TV global + channel emote sets in background
-    let mut seventv = SevenTvEmoteSet::fetch_global(http.as_ref());
-    seventv.fetch_channel(http.as_ref(), &broadcaster_id);
-    if !seventv.emotes.is_empty() {
-        let _ = tx.send(AsyncMsg::SevenTvLoaded(seventv.emotes.len()));
-    }
+    // Load 7TV global + channel emotes in parallel background thread so IRC connects in <0.5s!
+    let seventv = Arc::new(RwLock::new(SevenTvEmoteSet::default()));
+    let seventv_bg = if seventv_enabled {
+        let stv = Arc::clone(&seventv);
+        let http_7tv = Arc::clone(&http);
+        let tx_7tv = tx.clone();
+        let stop_7tv = Arc::clone(&stop);
+        let ch_id = broadcaster_id;
+        Some(thread::spawn(move || {
+            let mut set = SevenTvEmoteSet::fetch_global(http_7tv.as_ref());
+            if stop_7tv.load(Ordering::Relaxed) {
+                return;
+            }
+            let global_cnt = set.emotes.len();
+            if global_cnt > 0 {
+                if let Ok(mut g) = stv.write() {
+                    *g = set.clone();
+                }
+                let _ = tx_7tv.send(AsyncMsg::SevenTvLoaded(global_cnt));
+            }
+            set.fetch_channel(http_7tv.as_ref(), &ch_id);
+            if !stop_7tv.load(Ordering::Relaxed) && set.emotes.len() > global_cnt {
+                let total = set.emotes.len();
+                if let Ok(mut g) = stv.write() {
+                    *g = set;
+                }
+                let _ = tx_7tv.send(AsyncMsg::SevenTvLoaded(total));
+            }
+        }))
+    } else {
+        None
+    };
 
     let mut ws = match TwitchWsClient::connect(
         Duration::from_secs(6),
@@ -600,12 +773,18 @@ fn run_live_irc_worker(
         Ok(s) => s,
         Err(e) => {
             logger::log_line("WARN", "irc", &format!("IRC WSS connect failed: {e}"));
+            if let Some(h) = seventv_bg {
+                let _ = h.join();
+            }
             return;
         }
     };
 
     for line in anon_handshake_lines(&channel_login) {
         if ws.send_text(line.trim_end_matches(['\r', '\n'])).is_err() {
+            if let Some(h) = seventv_bg {
+                let _ = h.join();
+            }
             return;
         }
     }
@@ -625,8 +804,11 @@ fn run_live_irc_worker(
                             let _ = ws.send_text(&format!("PONG :{tok}"));
                         }
                         IrcEvent::Message(mut msg) => {
-                            // Merge Twitch native emotes with 7TV global + channel emotes
-                            msg.spans = seventv.apply_to_spans(&msg.spans, &msg.text);
+                            if seventv_enabled {
+                                if let Ok(g) = seventv.read() {
+                                    msg.spans = g.apply_to_spans(&msg.spans, &msg.text);
+                                }
+                            }
                             msg_count += 1;
                             if msg_count == 1 {
                                 logger::log_line(
@@ -659,5 +841,9 @@ fn run_live_irc_worker(
                 break;
             }
         }
+    }
+
+    if let Some(h) = seventv_bg {
+        let _ = h.join();
     }
 }

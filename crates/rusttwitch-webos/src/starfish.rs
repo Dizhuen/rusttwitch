@@ -345,6 +345,7 @@ pub struct StarfishSession {
     width: u32,
     height: u32,
     fps: f32,
+    area: (i32, i32, i32, i32),
     acb_loaded_sent: bool,
     acb_playing_sent: bool,
 }
@@ -364,8 +365,7 @@ impl StarfishSession {
         fps: f32,
         audio_rate_hz: u32,
         audio_channels: u32,
-        display_w: u32,
-        display_h: u32,
+        area: (i32, i32, i32, i32),
     ) -> Result<Self> {
         let sf = load_starfish_ffi()
             .ok_or_else(|| Error::Platform("libplayerAPIs.so.1 not available".into()))?;
@@ -415,9 +415,17 @@ impl StarfishSession {
                             }
                         }
                         let mut task: c_long = 0;
-                        let dw = display_w.max(1920) as c_long;
-                        let dh = display_h.max(1080) as c_long;
-                        let _ = (a.set_display_window)(acb_id, 0, 0, dw, dh, true, &mut task);
+                        let (ax, ay, aw, ah) = area;
+                        let fs = ax == 0 && ay == 0 && aw >= 1920 && ah >= 1080;
+                        let _ = (a.set_display_window)(
+                            acb_id,
+                            ax as c_long,
+                            ay as c_long,
+                            aw.max(320) as c_long,
+                            ah.max(180) as c_long,
+                            fs,
+                            &mut task,
+                        );
                     } else {
                         (a.destroy)(id);
                     }
@@ -468,6 +476,7 @@ impl StarfishSession {
             width,
             height,
             fps,
+            area,
             acb_loaded_sent: false,
             acb_playing_sent: false,
         })
@@ -510,26 +519,37 @@ impl StarfishSession {
                 }
                 let mut task: c_long = 0;
                 let _ = (a.set_state)(self.acb_id, ACB_APP_FOREGROUND, ACB_PLAY_PLAYING, &mut task);
-                // Re-assert 1920x1080 fullscreen plane after PLAYING so quality switches
-                // never shrink or shift the hardware video rectangle on LG webOS 3.5.
+                // Re-assert configured display plane (fullscreen or Side-by-Side) after PLAYING.
                 let mut dtask: c_long = 0;
-                let _ = (a.set_display_window)(self.acb_id, 0, 0, 1920, 1080, true, &mut dtask);
+                let (ax, ay, aw, ah) = self.area;
+                let fs = ax == 0 && ay == 0 && aw >= 1920 && ah >= 1080;
+                let _ = (a.set_display_window)(
+                    self.acb_id,
+                    ax as c_long,
+                    ay as c_long,
+                    aw.max(320) as c_long,
+                    ah.max(180) as c_long,
+                    fs,
+                    &mut dtask,
+                );
             }
         }
     }
 
-    pub fn set_display_window(&mut self, w: u32, h: u32, fullscreen: bool) {
+    pub fn set_display_window(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        self.area = (x, y, w, h);
         if let Some(a) = self.acb {
             if self.acb_id >= 0 {
+                let fs = x == 0 && y == 0 && w >= 1920 && h >= 1080;
                 let mut task: c_long = 0;
                 unsafe {
                     let _ = (a.set_display_window)(
                         self.acb_id,
-                        0,
-                        0,
+                        x as c_long,
+                        y as c_long,
                         w.max(320) as c_long,
                         h.max(180) as c_long,
-                        fullscreen,
+                        fs,
                         &mut task,
                     );
                 }

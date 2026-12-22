@@ -343,10 +343,14 @@ impl LiveFmp4Demuxer {
                         None
                     };
 
+                    let raw_dts_ns =
+                        ((cur_dts as i128) * 1_000_000_000i128 / timescale as i128) as i64;
                     let pts_ticks = (cur_dts as i64).saturating_add(cto);
                     let raw_pts_ns =
                         ((pts_ticks as i128) * 1_000_000_000i128 / timescale as i128) as i64;
-                    let base = *self.base_pts_ns.get_or_insert(raw_pts_ns);
+                    // Anchor base timeline to DTS (not first sample's PTS with positive B-frame CTO)
+                    // so subsequent B-frames never clamp to 0 and reorder smoothly at 60 FPS.
+                    let base = *self.base_pts_ns.get_or_insert(raw_dts_ns);
                     let pts_ns = raw_pts_ns
                         .saturating_sub(base)
                         .saturating_add(self.pts_offset_ns)

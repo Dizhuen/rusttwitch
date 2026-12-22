@@ -1157,11 +1157,271 @@ pub fn crop_rgba(img: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> Option<Rgba
     Some(RgbaImage { width: cw, height: ch, data: out })
 }
 
+
+/// Pure-Rust GIF87a/GIF89a first-frame RGBA decoder (LZW + global/local palette + transparency + interlace).
+/// Enables 100% of animated 7TV emotes (`1x.gif`) on LG webOS 3.5 without libwebp.so.
+fn decode_gif_rgba(data: &[u8]) -> Option<RgbaImage> {
+    if data.len() < 13 || (&data[0..6] != b"GIF87a" && &data[0..6] != b"GIF89a") {
+        return None;
+    }
+    let screen_w = u16::from_le_bytes([data[6], data[7]]) as usize;
+    let screen_h = u16::from_le_bytes([data[8], data[9]]) as usize;
+    if screen_w == 0 || screen_h == 0 || screen_w > MAX_PNG_WEBP_DIM || screen_h > MAX_PNG_WEBP_DIM {
+        return None;
+    }
+    if screen_w * screen_h > MAX_IMAGE_PIXELS {
+        return None;
+    }
+    let packed = data[10];
+    let has_gct = (packed & 0x80) != 0;
+    let gct_size = if has_gct { 1usize << ((packed & 0x07) + 1) } else { 0 };
+    let mut pos = 13usize;
+    let gct: &[u8] = if has_gct {
+        if pos + gct_size * 3 > data.len() {
+            return None;
+        }
+        let slice = &data[pos..pos + gct_size * 3];
+        pos += gct_size * 3;
+        slice
+    } else {
+        &[]
+    };
+
+    let mut transparent_idx: Option<u8> = None;
+
+    while pos < data.len() {
+        let intro = data[pos];
+        pos += 1;
+        match intro {
+            0x21 => {
+                // Extension block
+                if pos >= data.len() {
+                    break;
+                }
+                let label = data[pos];
+                pos += 1;
+                if label == 0xF9 && pos + 5 <= data.len() && data[pos] == 4 {
+                    let flags = data[pos + 1];
+                    if (flags & 0x01) != 0 {
+                        transparent_idx = Some(data[pos + 4]);
+                    } else {
+                        transparent_idx = None;
+                    }
+                }
+                // Skip sub-blocks
+                while pos < data.len() {
+                    let sub_len = data[pos] as usize;
+                    pos += 1;
+                    if sub_len == 0 {
+                        break;
+                    }
+                    pos = pos.saturating_add(sub_len).min(data.len());
+                }
+            }
+            0x2C => {
+                // Image Descriptor (decode first frame)
+                if pos + 9 > data.len() {
+                    return None;
+                }
+                let left = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+                let top = u16::from_le_bytes([data[pos + 2], data[pos + 3]]) as usize;
+                let img_w = u16::from_le_bytes([data[pos + 4], data[pos + 5]]) as usize;
+                let img_h = u16::from_le_bytes([data[pos + 6], data[pos + 7]]) as usize;
+                let ipacked = data[pos + 8];
+                pos += 9;
+                if img_w == 0 || img_h == 0 {
+                    return None;
+                }
+                let has_lct = (ipacked & 0x80) != 0;
+                let interlaced = (ipacked & 0x40) != 0;
+                let palette: &[u8] = if has_lct {
+                    let lct_size = 1usize << ((ipacked & 0x07) + 1);
+                    if pos + lct_size * 3 > data.len() {
+                        return None;
+                    }
+                    let slice = &data[pos..pos + lct_size * 3];
+                    pos += lct_size * 3;
+                    slice
+                } else {
+                    gct
+                };
+                if pos >= data.len() {
+                    return None;
+                }
+                let min_code_size = data[pos] as usize;
+                pos += 1;
+                if !(2..=8).contains(&min_code_size) {
+                    return None;
+                }
+                // Gather LZW sub-blocks
+                let mut lzw_bytes = Vec::new();
+                while pos < data.len() {
+                    let sub_len = data[pos] as usize;
+                    pos += 1;
+                    if sub_len == 0 {
+                        break;
+                    }
+                    let end = (pos + sub_len).min(data.len());
+                    lzw_bytes.extend_from_slice(&data[pos..end]);
+                    pos = end;
+                }
+
+                // LZW decode
+                let clear_code = 1usize << min_code_size;
+                let eoi_code = clear_code + 1;
+                let mut code_size = min_code_size + 1;
+                let mut next_code = eoi_code + 1;
+                let mut prefix = [0u16; 4096];
+                let mut suffix = [0u8; 4096];
+                for i in 0..clear_code {
+                    suffix[i] = i as u8;
+                }
+                let mut stack = Vec::with_capacity(4096);
+                let mut indices = Vec::with_capacity(img_w * img_h);
+
+                let mut bit_buf: u32 = 0;
+                let mut bit_cnt: usize = 0;
+                let mut byte_idx: usize = 0;
+                let mut prev_code: Option<usize> = None;
+
+                while indices.len() < img_w * img_h {
+                    while bit_cnt < code_size && byte_idx < lzw_bytes.len() {
+                        bit_buf |= (lzw_bytes[byte_idx] as u32) << bit_cnt;
+                        bit_cnt += 8;
+                        byte_idx += 1;
+                    }
+                    if bit_cnt < code_size {
+                        break;
+                    }
+                    let code = (bit_buf & ((1u32 << code_size) - 1)) as usize;
+                    bit_buf >>= code_size;
+                    bit_cnt -= code_size;
+
+                    if code == clear_code {
+                        code_size = min_code_size + 1;
+                        next_code = eoi_code + 1;
+                        prev_code = None;
+                        continue;
+                    }
+                    if code == eoi_code {
+                        break;
+                    }
+
+                    let mut cur = code;
+                    stack.clear();
+                    if cur >= next_code {
+                        if cur == next_code {
+                            if let Some(pc) = prev_code {
+                                // First byte of prev_code
+                                let mut walk = pc;
+                                while walk >= clear_code {
+                                    walk = prefix[walk] as usize;
+                                }
+                                stack.push(suffix[walk]);
+                                cur = pc;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    while cur >= clear_code {
+                        if stack.len() >= 4096 {
+                            break;
+                        }
+                        stack.push(suffix[cur]);
+                        cur = prefix[cur] as usize;
+                    }
+                    let first_byte = suffix[cur];
+                    stack.push(first_byte);
+                    for &b in stack.iter().rev() {
+                        if indices.len() < img_w * img_h {
+                            indices.push(b);
+                        }
+                    }
+                    if let Some(pc) = prev_code {
+                        if next_code < 4096 {
+                            prefix[next_code] = pc as u16;
+                            suffix[next_code] = first_byte;
+                            next_code += 1;
+                            if next_code == (1usize << code_size) && code_size < 12 {
+                                code_size += 1;
+                            }
+                        }
+                    }
+                    prev_code = Some(code);
+                }
+
+                let mut rgba = vec![0u8; screen_w * screen_h * 4];
+                let pass_starts = [0usize, 4, 2, 1];
+                let pass_steps = [8usize, 8, 4, 2];
+                let mut src_row = 0usize;
+
+                let write_row = |dst_y: usize, src_r: usize, rgba: &mut [u8]| {
+                    let sy = top + dst_y;
+                    if sy >= screen_h {
+                        return;
+                    }
+                    for x in 0..img_w {
+                        let sx = left + x;
+                        if sx >= screen_w {
+                            continue;
+                        }
+                        let idx_pos = src_r * img_w + x;
+                        if idx_pos >= indices.len() {
+                            return;
+                        }
+                        let ci = indices[idx_pos];
+                        if transparent_idx == Some(ci) {
+                            continue;
+                        }
+                        let pi = (ci as usize) * 3;
+                        if pi + 2 < palette.len() {
+                            let di = (sy * screen_w + sx) * 4;
+                            rgba[di] = palette[pi];
+                            rgba[di + 1] = palette[pi + 1];
+                            rgba[di + 2] = palette[pi + 2];
+                            rgba[di + 3] = 255;
+                        }
+                    }
+                };
+
+                if interlaced {
+                    for p_idx in 0..4 {
+                        let mut y = pass_starts[p_idx];
+                        while y < img_h {
+                            write_row(y, src_row, &mut rgba);
+                            src_row += 1;
+                            y += pass_steps[p_idx];
+                        }
+                    }
+                } else {
+                    for y in 0..img_h {
+                        write_row(y, y, &mut rgba);
+                    }
+                }
+
+                return Some(RgbaImage {
+                    width: screen_w as u32,
+                    height: screen_h as u32,
+                    data: rgba,
+                });
+            }
+            0x3B => break, // Trailer
+            _ => break,
+        }
+    }
+    None
+}
+
 pub fn decode_image_rgba(data: &[u8], max_w: u32, max_h: u32) -> Option<RgbaImage> {
     let img = if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
         decode_jpeg_rgba(data)?
     } else if data.len() >= 8 && &data[0..8] == b"\x89PNG\r\n\x1a\n" {
         decode_png_rgba(data)?
+    } else if data.len() >= 6 && (&data[0..6] == b"GIF87a" || &data[0..6] == b"GIF89a") {
+        decode_gif_rgba(data)?
     } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         decode_webp_rgba(data)?
     } else {

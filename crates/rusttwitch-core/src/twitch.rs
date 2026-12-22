@@ -311,7 +311,100 @@ pub fn fetch_channel_info(http: &dyn HttpClient, login: &str) -> Result<Option<C
     }))
 }
 
-/// Searches channels/streams by exact channel login lookup, category lookup, and
+/// Anonymous Twitch GQL `searchSuggestions` query — finds live channels by partial name.
+fn fetch_search_suggestions_live(http: &dyn HttpClient, query: &str) -> Result<Vec<StreamInfo>> {
+    const Q: &str = r#"query RustTwitchSearchSuggestions($q: String!) {
+  searchSuggestions(queryFragment: $q) {
+    edges {
+      node {
+        text
+        content {
+          __typename
+          ... on SearchSuggestionChannel {
+            id
+            login
+            user {
+              id
+              login
+              displayName
+              profileImageURL(width: 70)
+              stream {
+                id
+                title
+                viewersCount
+                createdAt
+                previewImageURL(width: 440, height: 248)
+                game { id name displayName }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}"#;
+    let vars = JsonValue::object(vec![("q", JsonValue::String(query.to_string()))]);
+    let root = post_gql(http, Q, vars)?;
+    let mut out = Vec::new();
+    if let Some(edges) = root
+        .path(&["data", "searchSuggestions", "edges"])
+        .and_then(|v| v.as_array())
+    {
+        for edge in edges {
+            let user = match edge.path(&["node", "content", "user"]) {
+                Some(u) if u.as_object().is_some() => u,
+                _ => continue,
+            };
+            let st = match user.get("stream") {
+                Some(st) if st.as_object().is_some() => st,
+                _ => continue,
+            };
+            let login = match user.get("login").and_then(|v| v.as_str()) {
+                Some(l) if !l.is_empty() => l.to_string(),
+                _ => continue,
+            };
+            let display_name = user
+                .get("displayName")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&login)
+                .to_string();
+            out.push(StreamInfo {
+                id: st.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                broadcaster_id: user.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                login,
+                display_name,
+                title: st.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                category_name: st
+                    .path(&["game", "displayName"])
+                    .or_else(|| st.path(&["game", "name"]))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                viewers: st.get("viewersCount").and_then(|v| v.as_u64()).unwrap_or(0),
+                language: String::new(),
+                preview_url: st
+                    .get("previewImageURL")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                avatar_url: user
+                    .get("profileImageURL")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                created_at: st
+                    .get("createdAt")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Searches channels/streams via Twitch GQL searchSuggestions, exact channel login,, category lookup, and
 /// case-insensitive filtering over cached live streams.
 pub fn search_live_streams(
     http: &dyn HttpClient,
@@ -331,6 +424,13 @@ pub fn search_live_streams(
             results.push(s);
         }
     };
+
+    // 0. Twitch GQL searchSuggestions (partial channel name -> live stream results).
+    if let Ok(suggested) = fetch_search_suggestions_live(http, q) {
+        for s in suggested {
+            push_unique(s);
+        }
+    }
 
     // 1. Direct exact channel lookup (works even when searchFor requires integrity).
     let login_candidate = q.replace(' ', "");

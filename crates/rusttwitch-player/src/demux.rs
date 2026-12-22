@@ -260,21 +260,16 @@ impl LiveTsDemuxer {
                 self.last_pts_90k = Some(raw);
                 self.clock_base_ns
             }
-            Some(prev) => {
-                let diff = (raw.wrapping_sub(prev)) & (TS_90K_MOD - 1);
+            Some(base_raw) => {
+                // Signed 33-bit wrap-aware delta from anchor (preserves B-frame reordering without drift).
+                let diff = (raw.wrapping_sub(base_raw)) & (TS_90K_MOD - 1);
                 let signed_ticks: i64 = if diff < TS_90K_HALF {
                     diff as i64
                 } else {
                     diff as i64 - TS_90K_MOD as i64
                 };
-                self.last_pts_90k = Some(raw);
                 let delta_ns = (signed_ticks as i128 * 1_000_000_000i128 / 90_000i128) as i64;
-                let candidate = self.last_out_pts_ns.saturating_add(delta_ns);
-                if candidate < 0 {
-                    0
-                } else {
-                    candidate
-                }
+                self.clock_base_ns.saturating_add(delta_ns).max(0)
             }
         };
         if ns > self.last_out_pts_ns {

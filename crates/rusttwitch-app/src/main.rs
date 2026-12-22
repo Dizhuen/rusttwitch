@@ -15,7 +15,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rusttwitch_core::config::AppConfig;
+use rusttwitch_core::config::{AppConfig, ChatMode};
 use rusttwitch_core::http::{CurlHttpClient, HttpClient, MockHttpClient};
 use rusttwitch_core::i18n::strings;
 use rusttwitch_core::jpeg::RgbaImage;
@@ -24,8 +24,8 @@ use rusttwitch_core::models::{ChatBadge, ChatMessage, ChatSpan, StreamInfo};
 use rusttwitch_core::twitch;
 use rusttwitch_ui::software::{render_to_png, write_uncompressed_png};
 use rusttwitch_ui::{
-    build_draw_list, ActiveScreen, DrawList, FocusZone, HitTarget, RemoteKey, UiState, LOGICAL_H,
-    LOGICAL_W,
+    build_draw_list, ActiveScreen, DrawList, FocusZone, HitTarget, PlayerFocus, RemoteKey,
+    UiState, LOGICAL_H, LOGICAL_W,
 };
 use rusttwitch_webos::{Gles2Renderer, PlatformEvent, WebOsWindow};
 
@@ -77,6 +77,73 @@ fn install_panic_hook() {
         logger::log_line("ERROR", "panic", &msg);
         logger::flush();
     }));
+}
+
+/// Computes exact 1920x1080 Starfish `AcbAPI_setDisplayWindow` coordinates:
+/// - SideBySide + chat visible: exact 16:9 centered on left `(0, 142, 1416, 796)` beside 504px chat.
+/// - Overlay or chat hidden: 100% fullscreen `(0, 0, 1920, 1080)`.
+fn compute_video_area(cfg: &AppConfig) -> (i32, i32, i32, i32) {
+    if cfg.chat_visible && cfg.chat_mode == ChatMode::SideBySide {
+        (0, 142, 1416, 796)
+    } else {
+        (0, 0, 1920, 1080)
+    }
+}
+
+fn sync_video_area(cfg: &AppConfig, active_playback: &Option<ActivePlayback>) {
+    if let Some(p) = active_playback.as_ref() {
+        let (x, y, w, h) = compute_video_area(cfg);
+        p.set_video_area(x, y, w, h);
+    }
+}
+
+/// Viewport-driven lazy thumbnail prefetching so EVERY stream & category loads as you scroll.
+fn request_visible_thumbnails(
+    state: &UiState,
+    gl: &Gles2Renderer,
+    thumb_loader: &ThumbnailLoader,
+) {
+    match state.screen {
+        ActiveScreen::Home | ActiveScreen::CategoryStreams | ActiveScreen::Following => {
+            let list = match state.screen {
+                ActiveScreen::Home => &state.top_streams,
+                ActiveScreen::CategoryStreams => &state.category_streams,
+                _ => &state.following_streams,
+            };
+            if list.is_empty() {
+                return;
+            }
+            let row = state.grid_idx / 4;
+            let start = row.saturating_sub(1) * 4;
+            let end = ((row + 4) * 4).min(list.len());
+            for st in &list[start..end] {
+                if !st.preview_url.is_empty() && !gl.has_texture(&st.preview_url) {
+                    thumb_loader.request(&st.preview_url);
+                }
+            }
+        }
+        ActiveScreen::Browse => {
+            if state.categories.is_empty() {
+                return;
+            }
+            let row = state.grid_idx / 5;
+            let start = row.saturating_sub(1) * 5;
+            let end = ((row + 4) * 5).min(state.categories.len());
+            for c in &state.categories[start..end] {
+                if !c.box_art_url.is_empty() && !gl.has_texture(&c.box_art_url) {
+                    thumb_loader.request(&c.box_art_url);
+                }
+            }
+        }
+        ActiveScreen::Search => {
+            for st in state.search_results.iter().take(8) {
+                if !st.preview_url.is_empty() && !gl.has_texture(&st.preview_url) {
+                    thumb_loader.request(&st.preview_url);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn main() {
@@ -163,43 +230,23 @@ fn main() {
             match msg {
                 AsyncMsg::TopStreams(Ok(list)) => {
                     state.loading_msg = None;
-                    for st in list.iter().take(12) {
-                        if !gl.has_texture(&st.preview_url) {
-                            thumb_loader.request(&st.preview_url);
-                        }
-                    }
                     state.top_streams = list;
                 }
                 AsyncMsg::TopStreams(Err(e)) => {
                     state.loading_msg = Some(e);
                 }
                 AsyncMsg::Categories(Ok(list)) => {
-                    for c in list.iter().take(15) {
-                        if !gl.has_texture(&c.box_art_url) {
-                            thumb_loader.request(&c.box_art_url);
-                        }
-                    }
                     state.categories = list;
                 }
                 AsyncMsg::Categories(Err(_)) => {}
                 AsyncMsg::CategoryStreams(cat, Ok(list)) => {
                     state.active_category = cat;
-                    for st in list.iter().take(12) {
-                        if !gl.has_texture(&st.preview_url) {
-                            thumb_loader.request(&st.preview_url);
-                        }
-                    }
                     state.category_streams = list;
                 }
                 AsyncMsg::CategoryStreams(_, Err(e)) => {
                     state.status_toast = Some(e);
                 }
                 AsyncMsg::SearchResults(Ok(list)) => {
-                    for st in list.iter().take(6) {
-                        if !gl.has_texture(&st.preview_url) {
-                            thumb_loader.request(&st.preview_url);
-                        }
-                    }
                     state.search_results = list;
                 }
                 AsyncMsg::SearchResults(Err(e)) => {
@@ -222,7 +269,6 @@ fn main() {
                     state.chat_connected = true;
                 }
                 AsyncMsg::ChatMessage(m) => {
-                    // Request all inline 7TV & Twitch emote textures
                     for span in &m.spans {
                         if let ChatSpan::Emote { url, .. } = span {
                             if !gl.has_texture(url) {
@@ -242,6 +288,9 @@ fn main() {
             }
         }
 
+        // 1b. Viewport-driven lazy thumbnail prefetching (loads all scrolled cards cleanly!)
+        request_visible_thumbnails(&state, &gl, &thumb_loader);
+
         // 2. Upload up to 4 decoded thumbnails/emotes per frame (60 FPS smooth budget)
         for _ in 0..4 {
             match thumb_rx.try_recv() {
@@ -254,13 +303,11 @@ fn main() {
         if let Some(vdir) = &opts.visual_test_dir {
             let elapsed = start_time.elapsed().as_secs_f32();
             if visual_stage == 0 && !state.top_streams.is_empty() && elapsed >= 3.5 {
-                // Capture Home screen with real live thumbnails
                 build_draw_list(&state, &cfg, &mut dl);
                 gl.render(&dl, win_w, win_h);
                 win.swap_buffers();
                 let rgba = gl.read_pixels_rgba(win_w, win_h);
                 let _ = write_uncompressed_png(&vdir.join("01_home_live.png"), win_w, win_h, &rgba);
-                // Open the #1 top live stream!
                 let first = state.top_streams[0].clone();
                 open_stream(
                     first,
@@ -278,7 +325,7 @@ fn main() {
                     && elapsed >= 12.0)
                     || elapsed >= 20.0)
             {
-                // Capture Live Player with decoded H.264 video frame + live IRCv3 chat + 7TV emotes + OSD
+                // Capture Live Player in Side-by-Side mode + live chat + emotes + OSD
                 state.osd_visible = true;
                 state.anim.osd_alpha = 1.0;
                 build_draw_list(&state, &cfg, &mut dl);
@@ -291,18 +338,33 @@ fn main() {
                     win_h,
                     &rgba,
                 );
+                // Also capture In-Player Twitch Settings Drawer
+                state.player_settings_open = true;
+                state.player_focus = PlayerFocus::SettingsDrawer;
+                build_draw_list(&state, &cfg, &mut dl);
+                gl.render(&dl, win_w, win_h);
+                win.swap_buffers();
+                let rgba2 = gl.read_pixels_rgba(win_w, win_h);
+                let _ = write_uncompressed_png(
+                    &vdir.join("03_player_settings_drawer.png"),
+                    win_w,
+                    win_h,
+                    &rgba2,
+                );
                 running = false;
             }
         }
 
-        // 4. OSD auto-hide timer
+        // 4. OSD auto-hide timer (paused while In-Player Settings Drawer is open)
         if state.screen == ActiveScreen::Player
             && state.osd_visible
+            && !state.player_settings_open
             && opts.visual_test_dir.is_none()
         {
             state.osd_timer_secs -= dt;
             if state.osd_timer_secs <= 0.0 {
                 state.osd_visible = false;
+                state.player_focus = PlayerFocus::OsdBar;
             }
         }
 
@@ -395,8 +457,19 @@ fn handle_pointer_move(x: f32, y: f32, dl: &DrawList, state: &mut UiState) {
     if state.screen == ActiveScreen::Player {
         state.osd_visible = true;
         state.osd_timer_secs = 7.0;
-        if let Some(HitTarget::PlayerOsdButton(idx)) = dl.hit_test(x, y) {
-            state.osd_btn_idx = idx;
+        match dl.hit_test(x, y) {
+            Some(HitTarget::PlayerSettingRow(idx)) => {
+                state.player_focus = PlayerFocus::SettingsDrawer;
+                state.player_settings_idx = idx;
+            }
+            Some(HitTarget::PlayerOsdButton(idx)) => {
+                state.player_focus = PlayerFocus::OsdBar;
+                state.osd_btn_idx = idx;
+            }
+            Some(HitTarget::PlayerChatToggle) => {
+                state.player_focus = PlayerFocus::ChatClose;
+            }
+            _ => {}
         }
         return;
     }
@@ -425,7 +498,9 @@ fn handle_pointer_move(x: f32, y: f32, dl: &DrawList, state: &mut UiState) {
                 state.focus = FocusZone::Content;
                 state.settings_idx = idx;
             }
-            HitTarget::PlayerOsdButton(_) | HitTarget::PlayerChatToggle => {}
+            HitTarget::PlayerOsdButton(_)
+            | HitTarget::PlayerChatToggle
+            | HitTarget::PlayerSettingRow(_) => {}
         }
     }
 }
@@ -447,15 +522,42 @@ fn handle_pointer_click(
 ) {
     let hit = dl.hit_test(x, y);
     if state.screen == ActiveScreen::Player {
+        if state.player_settings_open {
+            match hit {
+                Some(HitTarget::PlayerSettingRow(idx)) => {
+                    state.player_settings_idx = idx;
+                    step_player_setting(
+                        idx,
+                        true,
+                        state,
+                        cfg,
+                        cfg_dirty,
+                        active_playback,
+                        gl,
+                        http,
+                        tx,
+                    );
+                }
+                _ => {
+                    // Clicking outside drawer closes it
+                    state.player_settings_open = false;
+                    state.player_focus = PlayerFocus::OsdBar;
+                }
+            }
+            return;
+        }
         match hit {
             Some(HitTarget::PlayerChatToggle) => {
                 cfg.chat_visible = !cfg.chat_visible;
                 *cfg_dirty = true;
+                sync_video_area(cfg, active_playback);
+                state.player_focus = PlayerFocus::OsdBar;
             }
             Some(HitTarget::PlayerOsdButton(idx)) => {
                 state.osd_visible = true;
                 state.osd_timer_secs = 7.0;
                 state.osd_btn_idx = idx;
+                state.player_focus = PlayerFocus::OsdBar;
                 activate_player_osd_button(
                     idx,
                     state,
@@ -518,18 +620,30 @@ fn handle_pointer_click(
             HitTarget::SettingsRow(idx) => {
                 state.focus = FocusZone::Content;
                 state.settings_idx = idx;
-                step_setting(idx, true, cfg, cfg_dirty);
+                step_main_setting(idx, true, cfg, cfg_dirty);
             }
-            HitTarget::PlayerOsdButton(_) | HitTarget::PlayerChatToggle => {}
+            HitTarget::PlayerOsdButton(_)
+            | HitTarget::PlayerChatToggle
+            | HitTarget::PlayerSettingRow(_) => {}
         }
     }
 }
 
 fn handle_wheel(dy: i32, state: &mut UiState) {
-    if dy == 0 || state.screen == ActiveScreen::Player {
+    if dy == 0 {
         return;
     }
     let up = dy > 0;
+    if state.screen == ActiveScreen::Player {
+        if state.player_settings_open {
+            if up {
+                state.player_settings_idx = state.player_settings_idx.saturating_sub(1);
+            } else if state.player_settings_idx < 7 {
+                state.player_settings_idx += 1;
+            }
+        }
+        return;
+    }
     match state.screen {
         ActiveScreen::Home | ActiveScreen::CategoryStreams | ActiveScreen::Following => {
             let len = match state.screen {
@@ -564,7 +678,7 @@ fn handle_wheel(dy: i32, state: &mut UiState) {
         ActiveScreen::Settings => {
             if up {
                 state.settings_idx = state.settings_idx.saturating_sub(1);
-            } else if state.settings_idx < 6 {
+            } else if state.settings_idx < 10 {
                 state.settings_idx += 1;
             }
         }
@@ -594,9 +708,16 @@ fn activate_player_osd_button(
         1 => {
             cfg.chat_visible = !cfg.chat_visible;
             *cfg_dirty = true;
+            sync_video_area(cfg, active_playback);
         }
         2 => {
-            cycle_player_quality(state, cfg, active_playback, gl, http, tx);
+            state.player_settings_open = !state.player_settings_open;
+            if state.player_settings_open {
+                state.player_focus = PlayerFocus::SettingsDrawer;
+                state.player_settings_idx = 0;
+            } else {
+                state.player_focus = PlayerFocus::OsdBar;
+            }
         }
         3 => {
             if let Some(st) = state.active_stream.clone() {
@@ -605,6 +726,72 @@ fn activate_player_osd_button(
         }
         4 => {
             exit_player(state, cfg, cfg_dirty, cfg_dir, active_playback, gl);
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_player_setting(
+    idx: usize,
+    forward: bool,
+    state: &mut UiState,
+    cfg: &mut AppConfig,
+    cfg_dirty: &mut bool,
+    active_playback: &mut Option<ActivePlayback>,
+    gl: &mut Gles2Renderer,
+    http: Arc<dyn HttpClient>,
+    tx: mpsc::Sender<AsyncMsg>,
+) {
+    match idx {
+        0 => {
+            // Quality
+            if !state.player_qualities.is_empty() {
+                let len = state.player_qualities.len();
+                state.player_quality_idx = if forward {
+                    (state.player_quality_idx + 1) % len
+                } else {
+                    (state.player_quality_idx + len - 1) % len
+                };
+                let q = state.player_qualities[state.player_quality_idx].clone();
+                state.player_quality_label = q;
+                if let Some(st) = state.active_stream.clone() {
+                    open_stream(st, state, cfg, active_playback, gl, http, tx);
+                    // Keep drawer open so user sees quality applied cleanly
+                    state.player_settings_open = true;
+                    state.player_focus = PlayerFocus::SettingsDrawer;
+                }
+            }
+        }
+        1 => {
+            cfg.chat_visible = !cfg.chat_visible;
+            *cfg_dirty = true;
+            sync_video_area(cfg, active_playback);
+        }
+        2 => {
+            cfg.chat_mode = cfg.chat_mode.toggle();
+            *cfg_dirty = true;
+            sync_video_area(cfg, active_playback);
+        }
+        3 => {
+            cfg.chat_opacity_pct = step_opacity(cfg.chat_opacity_pct, forward);
+            *cfg_dirty = true;
+        }
+        4 => {
+            cfg.chat_font_scale_pct = step_font_scale(cfg.chat_font_scale_pct, forward);
+            *cfg_dirty = true;
+        }
+        5 => {
+            cfg.seventv_enabled = !cfg.seventv_enabled;
+            *cfg_dirty = true;
+        }
+        6 => {
+            cfg.low_latency = !cfg.low_latency;
+            *cfg_dirty = true;
+        }
+        7 => {
+            cfg.language = cfg.language.toggle();
+            *cfg_dirty = true;
         }
         _ => {}
     }
@@ -643,58 +830,100 @@ fn exit_player(
     *active_playback = None;
     gl.clear_video_frame();
     state.has_desktop_video_frame = false;
+    state.player_settings_open = false;
+    state.player_focus = PlayerFocus::OsdBar;
     state.screen = state.prev_screen;
     state.focus = FocusZone::Content;
 }
 
-fn step_setting(idx: usize, forward: bool, cfg: &mut AppConfig, cfg_dirty: &mut bool) {
+fn step_opacity(cur: u8, forward: bool) -> u8 {
+    if forward {
+        match cur {
+            0..=59 => 70,
+            60..=79 => 85,
+            80..=92 => 95,
+            _ => 50,
+        }
+    } else {
+        match cur {
+            93..=100 => 85,
+            80..=92 => 70,
+            60..=79 => 50,
+            _ => 95,
+        }
+    }
+}
+
+fn step_font_scale(cur: u8, forward: bool) -> u8 {
+    if forward {
+        if cur <= 90 {
+            100
+        } else if cur < 115 {
+            120
+        } else {
+            85
+        }
+    } else if cur >= 115 {
+        100
+    } else if cur > 90 {
+        85
+    } else {
+        120
+    }
+}
+
+fn step_main_setting(idx: usize, forward: bool, cfg: &mut AppConfig, cfg_dirty: &mut bool) {
     match idx {
         0 => {
             cfg.language = cfg.language.toggle();
             *cfg_dirty = true;
         }
         1 => {
-            cfg.chat_visible = !cfg.chat_visible;
-            *cfg_dirty = true;
-        }
-        2 => {
-            cfg.chat_opacity_pct = if forward {
-                match cfg.chat_opacity_pct {
-                    0..=59 => 70,
-                    60..=79 => 85,
-                    80..=92 => 95,
-                    _ => 50,
-                }
-            } else {
-                match cfg.chat_opacity_pct {
-                    93..=100 => 85,
-                    80..=92 => 70,
-                    60..=79 => 50,
-                    _ => 95,
-                }
-            };
-            *cfg_dirty = true;
-        }
-        3 => {
-            cfg.animations_enabled = !cfg.animations_enabled;
-            *cfg_dirty = true;
-        }
-        4 => {
             cfg.preferred_quality = if forward {
                 match cfg.preferred_quality.as_str() {
                     "auto" => "1080p60".into(),
                     "1080p60" => "720p60".into(),
                     "720p60" => "480p".into(),
+                    "480p" => "360p".into(),
                     _ => "auto".into(),
                 }
             } else {
                 match cfg.preferred_quality.as_str() {
-                    "auto" => "480p".into(),
+                    "auto" => "360p".into(),
+                    "360p" => "480p".into(),
                     "480p" => "720p60".into(),
                     "720p60" => "1080p60".into(),
                     _ => "auto".into(),
                 }
             };
+            *cfg_dirty = true;
+        }
+        2 => {
+            cfg.chat_visible = !cfg.chat_visible;
+            *cfg_dirty = true;
+        }
+        3 => {
+            cfg.chat_mode = cfg.chat_mode.toggle();
+            *cfg_dirty = true;
+        }
+        4 => {
+            cfg.chat_opacity_pct = step_opacity(cfg.chat_opacity_pct, forward);
+            *cfg_dirty = true;
+        }
+        5 => {
+            cfg.chat_font_scale_pct = step_font_scale(cfg.chat_font_scale_pct, forward);
+            *cfg_dirty = true;
+        }
+        6 => {
+            cfg.seventv_enabled = !cfg.seventv_enabled;
+            *cfg_dirty = true;
+        }
+        7 => {
+            cfg.low_latency = !cfg.low_latency;
+            *cfg_dirty = true;
+        }
+        8 => {
+            cfg.animations_enabled = !cfg.animations_enabled;
             *cfg_dirty = true;
         }
         _ => {}
@@ -735,15 +964,61 @@ fn handle_remote_key(
     tx: mpsc::Sender<AsyncMsg>,
 ) {
     if state.screen == ActiveScreen::Player {
-        // Spotifast-grade Player controls:
-        // - Direct color/media hotkeys work whether OSD is visible or hidden.
-        // - First D-pad/OK press when OSD is hidden ONLY wakes OSD (never accidentally fires button 0).
-        // - Contextual Back peels one layer: hides OSD first, second Back exits Player.
+        // 1. In-Player Twitch Settings Drawer active
+        if state.player_settings_open {
+            match key {
+                RemoteKey::Back => {
+                    state.player_settings_open = false;
+                    state.player_focus = PlayerFocus::OsdBar;
+                    state.osd_timer_secs = 7.0;
+                }
+                RemoteKey::Exit => {
+                    exit_player(state, cfg, cfg_dirty, cfg_dir, active_playback, gl);
+                }
+                RemoteKey::Up => {
+                    state.player_settings_idx = state.player_settings_idx.saturating_sub(1);
+                }
+                RemoteKey::Down if state.player_settings_idx < 7 => {
+                    state.player_settings_idx += 1;
+                }
+                RemoteKey::Left => {
+                    step_player_setting(
+                        state.player_settings_idx,
+                        false,
+                        state,
+                        cfg,
+                        cfg_dirty,
+                        active_playback,
+                        gl,
+                        http,
+                        tx,
+                    );
+                }
+                RemoteKey::Right | RemoteKey::Ok => {
+                    step_player_setting(
+                        state.player_settings_idx,
+                        true,
+                        state,
+                        cfg,
+                        cfg_dirty,
+                        active_playback,
+                        gl,
+                        http,
+                        tx,
+                    );
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 2. OSD hidden: direct hotkeys work immediately; D-pad/OK ONLY wakes OSD
         if !state.osd_visible {
             match key {
                 RemoteKey::Blue => {
                     cfg.chat_visible = !cfg.chat_visible;
                     *cfg_dirty = true;
+                    sync_video_area(cfg, active_playback);
                 }
                 RemoteKey::PlayPause => {
                     state.player_paused = !state.player_paused;
@@ -773,6 +1048,7 @@ fn handle_remote_key(
                 | RemoteKey::Right
                 | RemoteKey::Info => {
                     state.osd_visible = true;
+                    state.player_focus = PlayerFocus::OsdBar;
                     state.osd_timer_secs = 7.0;
                 }
                 RemoteKey::Yellow => {}
@@ -780,7 +1056,38 @@ fn handle_remote_key(
             return;
         }
 
-        // OSD is currently visible
+        // 3. OSD visible & ChatClose ('x') focused
+        if state.player_focus == PlayerFocus::ChatClose {
+            state.osd_timer_secs = 7.0;
+            match key {
+                RemoteKey::Ok => {
+                    cfg.chat_visible = false;
+                    *cfg_dirty = true;
+                    sync_video_area(cfg, active_playback);
+                    state.player_focus = PlayerFocus::OsdBar;
+                }
+                RemoteKey::Left | RemoteKey::Down => {
+                    state.player_focus = PlayerFocus::OsdBar;
+                }
+                RemoteKey::Back => {
+                    state.osd_visible = false;
+                    state.player_focus = PlayerFocus::OsdBar;
+                }
+                RemoteKey::Exit => {
+                    exit_player(state, cfg, cfg_dirty, cfg_dir, active_playback, gl);
+                }
+                RemoteKey::Blue => {
+                    cfg.chat_visible = !cfg.chat_visible;
+                    *cfg_dirty = true;
+                    sync_video_area(cfg, active_playback);
+                    state.player_focus = PlayerFocus::OsdBar;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 4. OSD visible & OsdBar focused
         match key {
             RemoteKey::Back => {
                 state.osd_visible = false;
@@ -788,12 +1095,21 @@ fn handle_remote_key(
             RemoteKey::Exit => {
                 exit_player(state, cfg, cfg_dirty, cfg_dir, active_playback, gl);
             }
-            RemoteKey::Up | RemoteKey::Down => {
+            RemoteKey::Up => {
+                if cfg.chat_visible {
+                    state.player_focus = PlayerFocus::ChatClose;
+                    state.osd_timer_secs = 7.0;
+                } else {
+                    state.osd_visible = false;
+                }
+            }
+            RemoteKey::Down => {
                 state.osd_visible = false;
             }
             RemoteKey::Blue => {
                 cfg.chat_visible = !cfg.chat_visible;
                 *cfg_dirty = true;
+                sync_video_area(cfg, active_playback);
                 state.osd_timer_secs = 7.0;
             }
             RemoteKey::Red => {
@@ -819,6 +1135,8 @@ fn handle_remote_key(
             RemoteKey::Right => {
                 if state.osd_btn_idx < 4 {
                     state.osd_btn_idx += 1;
+                } else if cfg.chat_visible {
+                    state.player_focus = PlayerFocus::ChatClose;
                 }
                 state.osd_timer_secs = 7.0;
             }
@@ -959,8 +1277,8 @@ fn handle_remote_key(
                 state.focus = FocusZone::Rail;
             }
             RemoteKey::Left => {
-                if state.settings_idx <= 4 {
-                    step_setting(state.settings_idx, false, cfg, cfg_dirty);
+                if state.settings_idx <= 8 {
+                    step_main_setting(state.settings_idx, false, cfg, cfg_dirty);
                 } else {
                     if *cfg_dirty {
                         let _ = cfg.save_to(cfg_dir);
@@ -970,10 +1288,10 @@ fn handle_remote_key(
                 }
             }
             RemoteKey::Right | RemoteKey::Ok => {
-                step_setting(state.settings_idx, true, cfg, cfg_dirty);
+                step_main_setting(state.settings_idx, true, cfg, cfg_dirty);
             }
             RemoteKey::Up => state.settings_idx = state.settings_idx.saturating_sub(1),
-            RemoteKey::Down if state.settings_idx < 6 => {
+            RemoteKey::Down if state.settings_idx < 10 => {
                 state.settings_idx += 1;
             }
             _ => {}
@@ -1010,17 +1328,19 @@ fn handle_search_key(
         return;
     }
 
+    // 45-key keyboard: 0..40 = 4 rows x 10 cols (Row 0 = digits 1..0, Rows 1..3 = letters);
+    // 40..45 = 5 action buttons (LANG, SPACE, DEL, CLEAR, GO).
     let keys = state.kb_keys();
     match key {
         RemoteKey::Left => {
-            if state.search_kb_idx.is_multiple_of(10) || state.search_kb_idx == 30 {
+            if state.search_kb_idx.is_multiple_of(10) || state.search_kb_idx == 40 {
                 state.focus = FocusZone::Rail;
             } else {
                 state.search_kb_idx -= 1;
             }
         }
         RemoteKey::Right => {
-            if (state.search_kb_idx < 30 && state.search_kb_idx % 10 == 9)
+            if (state.search_kb_idx < 40 && state.search_kb_idx % 10 == 9)
                 || state.search_kb_idx == keys.len() - 1
             {
                 if !state.search_results.is_empty() {
@@ -1032,17 +1352,17 @@ fn handle_search_key(
             }
         }
         RemoteKey::Up => {
-            if state.search_kb_idx >= 30 {
-                state.search_kb_idx = 20 + (state.search_kb_idx - 30) * 2;
+            if state.search_kb_idx >= 40 {
+                state.search_kb_idx = 30 + (state.search_kb_idx - 40) * 2;
             } else if state.search_kb_idx >= 10 {
                 state.search_kb_idx -= 10;
             }
         }
         RemoteKey::Down => {
-            if state.search_kb_idx < 20 {
+            if state.search_kb_idx < 30 {
                 state.search_kb_idx += 10;
-            } else if state.search_kb_idx < 30 {
-                state.search_kb_idx = 30 + ((state.search_kb_idx - 20) / 2).min(4);
+            } else if state.search_kb_idx < 40 {
+                state.search_kb_idx = 40 + ((state.search_kb_idx - 30) / 2).min(4);
             }
         }
         RemoteKey::Back => state.focus = FocusZone::Rail,
@@ -1052,7 +1372,10 @@ fn handle_search_key(
             "DEL" => {
                 state.search_query.pop();
             }
-            "CLEAR" => state.search_query.clear(),
+            "CLEAR" => {
+                state.search_query.clear();
+                state.search_results.clear();
+            }
             "GO" => {
                 let q = state.search_query.clone();
                 let cached = state.top_streams.clone();
@@ -1134,6 +1457,8 @@ fn open_stream(
     };
     state.screen = ActiveScreen::Player;
     state.focus = FocusZone::PlayerOsd;
+    state.player_focus = PlayerFocus::OsdBar;
+    state.player_settings_open = false;
     state.osd_visible = true;
     state.osd_timer_secs = 6.0;
     state.osd_btn_idx = 0;
@@ -1149,7 +1474,16 @@ fn open_stream(
     } else {
         state.player_quality_label.clone()
     };
-    *active_playback = Some(ActivePlayback::start(http, stream, pref, tx));
+    let area = compute_video_area(cfg);
+    *active_playback = Some(ActivePlayback::start(
+        http,
+        stream,
+        pref,
+        area,
+        cfg.seventv_enabled,
+        cfg.low_latency,
+        tx,
+    ));
 }
 
 fn spawn_load_home(http: Arc<dyn HttpClient>, tx: mpsc::Sender<AsyncMsg>) {
