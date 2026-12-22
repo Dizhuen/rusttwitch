@@ -181,16 +181,10 @@ jobs:
       - name: 7-Gate ELF/ABI verification (verify-binary.py)
         run: |
           source packaging/webos/webos-env.sh ~/.local/share/webos-sdk
-          mkdir -p dist dist-bundled-libs
-          if [[ ! -f "${WEBOS_SYSROOT}/usr/lib/libSDL2-2.0.so.0" ]]; then
-            echo "Error: required libSDL2-2.0.so.0 not found at ${WEBOS_SYSROOT}/usr/lib/libSDL2-2.0.so.0" >&2
-            exit 1
-          fi
-          cp -L "${WEBOS_SYSROOT}/usr/lib/libSDL2-2.0.so.0" dist-bundled-libs/libSDL2-2.0.so.0
+          mkdir -p dist
           python3 packaging/webos/verify-binary.py \
             --binary target/armv7-unknown-linux-gnueabi/release/rusttwitch \
             --sysroot "${WEBOS_SYSROOT}" \
-            --bundled-lib-dir dist-bundled-libs \
             --json-out dist/webos-binary-metrics.json
       - name: Package & verify IPK
         env:

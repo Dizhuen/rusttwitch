@@ -15,10 +15,9 @@ use std::os::raw::{c_char, c_float, c_int, c_uint};
 pub const WEBOS_SCANCODE_BACK: i32 = 482;
 
 /// Strict SDL2 `dlopen` search order: system webOS SDL2 first.
-pub fn sdl2_candidate_paths() -> [&'static str; 4] {
+pub fn sdl2_candidate_paths() -> [&'static str; 3] {
     [
         "/usr/lib/libSDL2-2.0.so.0",
-        "./lib/libSDL2-2.0.so.0",
         "libSDL2-2.0.so.0",
         "libSDL2.so",
     ]

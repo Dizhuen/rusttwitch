@@ -42,9 +42,9 @@ if [[ -f /etc/ssl/certs/ca-certificates.crt ]]; then
     cp /etc/ssl/certs/ca-certificates.crt "${STAGE_DIR}/cacert.pem"
 fi
 
-if [[ -n "${WEBOS_SYSROOT:-}" && -f "${WEBOS_SYSROOT}/usr/lib/libSDL2-2.0.so.0" ]]; then
-    cp -L "${WEBOS_SYSROOT}/usr/lib/libSDL2-2.0.so.0" "${STAGE_DIR}/lib/libSDL2-2.0.so.0"
-fi
+# Do NOT bundle sysroot libSDL2-2.0.so.0 (buildroot SDL2 only has the dummy video driver);
+# LG webOS 3.5 provides the real Wayland/LSM /usr/lib/libSDL2-2.0.so.0 at runtime.
+rm -f "${STAGE_DIR}/lib"/libSDL2*.so*
 
 if ls "${STAGE_DIR}/lib"/libstdc++.so* >/dev/null 2>&1; then
     echo "Error: libstdc++.so* must not be bundled in lib/" >&2

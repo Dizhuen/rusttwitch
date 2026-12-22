@@ -315,9 +315,14 @@ Options:
         cli.webos_launch_params
     );
 
+    twitch_core::logger::flush();
     let cfg = SevenTvConfigV1::default();
     let cancel = CoopCancel::new();
+    twitch_core::rtw_info!("boot", "Initializing rustls TLS config...");
+    twitch_core::logger::flush();
     let _tls = twitch_net::build_tls_client_config();
+    twitch_core::rtw_info!("boot", "TLS config ready; checking VRAM invariants");
+    twitch_core::logger::flush();
     assert!(vram_pools_within_budget(), "VRAM budget invariant violated");
 
     if self_test {

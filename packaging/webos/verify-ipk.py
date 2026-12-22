@@ -280,12 +280,10 @@ def verify_ipk(ipk_path: Path) -> None:
             bin_bytes = read_regular_file(dtar, members_by_path[bin_path], bin_path)
             check_arm32_elf(bin_bytes, BIN_NAME)
 
-            # Mandatory lib/libSDL2-2.0.so.0 check (matches donor spotifast verify-ipk.py)
+            # Do NOT bundle dummy buildroot libSDL2-2.0.so.0 — LG webOS 3.5 must load system SDL2
             sdl2_path = f"{APP_PREFIX}/lib/libSDL2-2.0.so.0"
-            if sdl2_path not in members_by_path or not members_by_path[sdl2_path].isfile():
-                fail(f"missing {sdl2_path}")
-            sdl2_bytes = read_regular_file(dtar, members_by_path[sdl2_path], sdl2_path)
-            check_arm32_elf(sdl2_bytes, "lib/libSDL2-2.0.so.0")
+            if sdl2_path in members_by_path:
+                fail(f"unexpected bundled {sdl2_path} (must use system webOS SDL2)")
 
             # Check bundled CA bundle
             cacert_path = f"{APP_PREFIX}/cacert.pem"
