@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crate::http::{HttpClient, HttpRequest};
 use crate::json::JsonValue;
-use crate::models::EmoteDef;
+use crate::models::{ChatSpan, EmoteDef};
 
 /// Loaded 7TV emote lookup table keyed by emote token name.
 #[derive(Debug, Clone, Default)]
@@ -92,8 +92,31 @@ impl SevenTvEmoteSet {
             } else {
                 format!("https://cdn.7tv.app/emote/{id}")
             };
-            let url_1x = format!("{base}/1x.webp");
-            let url_2x = format!("{base}/2x.webp");
+            let mut has_1x_png = false;
+            let mut has_2x_png = false;
+            if let Some(files) = item.path(&["data", "host", "files"]).and_then(|v| v.as_array()) {
+                for f in files {
+                    if let Some(fname) = f.get("name").and_then(|v| v.as_str()) {
+                        if fname == "1x.png" {
+                            has_1x_png = true;
+                        } else if fname == "2x.png" {
+                            has_2x_png = true;
+                        }
+                    }
+                }
+            }
+            let url_1x = if has_1x_png {
+                format!("{base}/1x.png")
+            } else if has_2x_png {
+                format!("{base}/2x.png")
+            } else {
+                format!("{base}/1x.webp")
+            };
+            let url_2x = if has_2x_png {
+                format!("{base}/2x.png")
+            } else {
+                format!("{base}/2x.webp")
+            };
             self.emotes.insert(
                 name.clone(),
                 EmoteDef {
@@ -146,6 +169,35 @@ impl SevenTvEmoteSet {
         }
         if !pending_text.is_empty() {
             out.push(ChatToken::Text(pending_text));
+        }
+        out
+    }
+
+    /// Applies 7TV emote matching over existing spans (preserving Twitch native emotes).
+    pub fn apply_to_spans(&self, existing: &[ChatSpan], fallback_text: &str) -> Vec<ChatSpan> {
+        let base_spans: Vec<ChatSpan> = if existing.is_empty() {
+            vec![ChatSpan::Text(fallback_text.to_string())]
+        } else {
+            existing.to_vec()
+        };
+        if self.emotes.is_empty() {
+            return base_spans;
+        }
+        let mut out = Vec::new();
+        for sp in base_spans {
+            match sp {
+                ChatSpan::Emote { .. } => out.push(sp),
+                ChatSpan::Text(t) => {
+                    for tok in self.tokenize(&t) {
+                        match tok {
+                            ChatToken::Text(s) => out.push(ChatSpan::Text(s)),
+                            ChatToken::Emote { name, url, .. } => {
+                                out.push(ChatSpan::Emote { name, url });
+                            }
+                        }
+                    }
+                }
+            }
         }
         out
     }

@@ -1,28 +1,25 @@
-# RustTwitch — Handoff & Current Verified State
+# RustTwitch — Session Handoff
 
-Last updated: 2026-12-22
-Version: `v0.6.0` (clean-slate zero-dependency rebuild modeled 1:1 on `Dizhuen/RustTube`)
+## Current Status
+- **Baseline:** Clean-slate `v0.6.0` (commit `0eedd52`, CI `51155747093`) upgraded to fix all 4 LG webOS 3.5 hardware issues reported from real TV testing.
+- **Verification:** `cargo clippy --workspace --all-targets -- -D warnings` = 0 warnings; `cargo test --workspace` = 25/25 passed; `--self-test` = PASSED; live Xvfb + Mesa GLES 2.0 `--visual-test` visually verified with live 1080p60 Twitch video (zero commercial break), live IRCv3 chat, inline Twitch/7TV emotes, colored Subscriber badge icons, and `x` hide-chat button.
 
-## Verified Passing Gates
-- **Zero external crates:** `Cargo.lock` contains only the 5 workspace crates (`rusttwitch-core`, `rusttwitch-player`, `rusttwitch-ui`, `rusttwitch-webos`, `rusttwitch-app`). Zero `ring`, zero `rustls`, zero `tokio`, zero `glibc_compat.c`.
-- `cargo clippy --workspace --all-targets -- -D warnings`: **0 warnings, 0 errors**.
-- `cargo test --workspace`: **25/25 unit tests passing** (GQL/Usher URL, HLS master/media + `#EXT-X-MAP`, MPEG-TS demuxer, CMAF fMP4 demuxer, IRCv3 parser, 7TV parser, JSON/JPEG/PNG/WebP, ByteBoundedLru, DiskLruCache, SHA-256).
-- `rusttwitch '{"launchedFrom":"home"}' --self-test`: **PASSED** (verifies LG webOS SAM JSON launch-parameter resilience).
-- **Live Xvfb + Mesa GLES 2.0 Visual Verification (`--visual-test`):**
-  - `01_home_live.png`: verified live Twitch GQL top streams + thumbnails + Russian Roboto UI + Cairo vector icons.
-  - `02_player_live_stream.png`: verified live decoded H.264 stream (`1080p60` CMAF fMP4 init + media segments) + live Twitch IRCv3 chat over `wss://irc-ws.chat.twitch.tv:443` + `7TV` channel emotes (`994` loaded) + auto-hiding Russian OSD.
-
-## Key Runtime Findings Baked Into Code
-1. **Twitch GQL `PlaybackAccessToken_Live`:** Declaring unused `$vodID`/`$isVod` variables causes Twitch GQL to reject the operation with validation errors; `request_pat` now declares only `$login`, `$playerType`, and `$platform`.
-2. **Twitch Usher HLS v6 CMAF fMP4 (`#EXT-X-MAP`):** Twitch Usher now delivers CMAF fMP4 (`#EXT-X-MAP` init segment + `emsg`/`moof`/`mdat`) on live streams. `rusttwitch-player` now supports **both** classic MPEG-TS (`LiveTsDemuxer`) and CMAF fMP4 (`LiveFmp4Demuxer`), routing automatically per segment into LG webOS 3.5 `StarfishSession::feed_packet` (H.264 Annex-B + AAC ADTS) and `DesktopFfmpegDecoder`.
-3. **Twitch IRCv3 over WSS (`wss://irc-ws.chat.twitch.tv:443`):** Raw port 6697 can fail behind proxies/firewalls; `TwitchWsClient` implements zero-dependency RFC 6455 WebSocket framing over dynamically loaded OpenSSL (`libssl.so.1.1`/`libssl.so.3`) with `poll()` + `SSL_pending()` so short stop-poll timeouts never trip `SSL_ERROR_SYSCALL`.
-
-## LG webOS 3.5 Packaging & CI Contract
-- Workflow: `.github/workflows/webos-release.yml`
-  - `test` job (`ubuntu-24.04`): `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `--self-test`.
-  - `build-webos-ipk` job (`ubuntu-24.04-arm`): `webosbrew/native-toolchain` (`webos-d7ed7ee.6`), target `armv7-unknown-linux-gnueabi`, `RUSTFLAGS="-C link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib"`, bundles `libcurl.so.4`, `libssl.so.1.1`, `libcrypto.so.1.1`, `cacert.pem` (NEVER `libSDL2-2.0.so.0`), `umask 022`, `@webos-tools/cli@3.2.6` `ares-package`, auto-SemVer GitHub Release.
-
-## Next Recommended Improvements (Post-v0.6.0)
-- Inline 7TV emote bitmap rendering directly inside chat message rows (currently emote set is loaded and counted; next step is texture-caching top emote thumbnails).
-- Full Contour A OAuth Device Code Flow UI modal in Settings (backend `start_device_auth` / `poll_device_auth` / `fetch_followed_live_streams` already implemented in `rusttwitch-core/src/twitch.rs`).
-- VOD & Clips playback tabs.
+## Hardware Fixes Implemented
+1. **Spotifast-Grade Remote & Magic Remote Controls (`rusttwitch-webos/src/lib.rs`, `rusttwitch-app/src/main.rs`, `rusttwitch-ui/src/lib.rs`):**
+   - Latched webOS SDL2 `SDL_KeyboardEvent` ABI detection (`LATCHED_SDL_KEY_ABI`) with full hardware-verified LG webOS 3.5 scancodes (`BACK=482`, `BLUE=489/406`, `RED=486/403`, `GREEN=487/404`, `YELLOW=488/405`, `PLAY/PAUSE=450/452/454/455/415/261/72`, D-pad `79..82`, `OK=40/88`).
+   - 90 ms repeat cadence for directional keys only; non-directional keys ignore repeats.
+   - Contextual `Back` layer-peeling in Player (first `Back` hides OSD, second `Back` exits stream; in Rail returns to Home).
+   - First D-pad/OK press when OSD is hidden wakes OSD only (never fires button 0 accidentally).
+   - Full Magic Remote support: `PointerMove` (3px gyro deadzone, hover focus, OSD wake), `PointerClick` via `DrawList::hit_test` (`RailItem`, `StreamCard`, `CategoryCard`, `SearchKey`, `SearchResult`, `SettingsRow`, `PlayerOsdButton`, `PlayerChatToggle`), and `Wheel` scrolling.
+   - Direct `Left`/`Right` value stepping in Settings and debounced config persistence (`cfg_dirty`).
+2. **Pre-Roll Ad Mitigation & Post-Ad Freeze Fix (`rusttwitch-core/src/twitch.rs`, `rusttwitch-player/src/fmp4.rs`, `rusttwitch-webos/src/starfish.rs`, `rusttwitch-app/src/handlers.rs`):**
+   - Switched PlaybackAccessToken `playerType` preference to `embed` -> `frontpage` -> `site` (Streamlink default), avoiding web pre-roll commercial breaks while keeping H.264.
+   - Fixed fMP4 monotonic PTS rebasing (`reset_timeline()` / `on_discontinuity()`), `esds` AAC `AudioSpecificConfig` parsing, and `tfhd` `base_data_offset`.
+   - On `#EXT-X-MAP` change or `#EXT-X-DISCONTINUITY`: flush queues, rebase PTS, cleanly drop & reopen `StarfishSession`, and gate video samples until first IDR keyframe (`is_keyframe == true`).
+   - Fixed 6-arg `AcbAPI` callback signature, `acb_id >= 0` checks, per-session `ACB_READY_ID`, and `SF_EVENT_ERROR`/`SF_EVENT_ERROR_TEXT` decoder error recovery.
+3. **Hideable Chat + 7TV & Twitch Emotes + Colored Badge Icons (`rusttwitch-core/src/{models.rs,irc.rs,seventv.rs}`, `rusttwitch-ui/src/lib.rs`, `rusttwitch-app/src/{handlers.rs,main.rs}`):**
+   - Animated 60 FPS chat hide/show (`UiAnimState::chat_w` 336 ↔ 0 px) via Blue key, OSD `"Чат: Вкл/Выкл"` button, or clickable `x` button in chat header.
+   - Inline 22×22 rendering for both Twitch native emotes (`emotes=` IRCv3 tag) and 7TV global + channel emotes (`1x.png`/`2x.png` preferred for `libpng` decoder).
+   - Real 16×16 colored badge icons for Broadcaster, Moderator, VIP, Subscriber, Partner, Prime, and Turbo.
+4. **Fullscreen Quality Switch Scaling (`rusttwitch-webos/src/starfish.rs`, `rusttwitch-app/src/handlers.rs`):**
+   - Locked `AcbAPI_setDisplayWindow` to `1920×1080` (`fullscreen = true`) on open and re-asserted after `ACB_PLAY_PLAYING` in `poll_display()`, eliminating random offset/shrink on quality changes.

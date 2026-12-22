@@ -7,7 +7,7 @@ pub mod software;
 use rusttwitch_core::config::AppConfig;
 use rusttwitch_core::i18n::{strings, Language};
 use rusttwitch_core::models::{
-    format_viewers, CategoryInfo, ChatBadge, ChatMessage, StreamInfo,
+    format_viewers, CategoryInfo, ChatBadge, ChatMessage, ChatSpan, StreamInfo,
 };
 
 use crate::font_atlas::measure_text;
@@ -126,16 +126,53 @@ pub enum DrawCmd {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitTarget {
+    RailItem(usize),
+    StreamCard(usize),
+    CategoryCard(usize),
+    SearchKey(usize),
+    SearchResult(usize),
+    SettingsRow(usize),
+    PlayerOsdButton(usize),
+    PlayerChatToggle,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HitRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub target: HitTarget,
+}
+
 #[derive(Default)]
 pub struct DrawList {
     pub bg: Color,
     pub cmds: Vec<DrawCmd>,
+    pub hit_targets: Vec<HitRect>,
 }
 
 impl DrawList {
     pub fn reset(&mut self, bg: Color) {
         self.bg = bg;
         self.cmds.clear();
+        self.hit_targets.clear();
+    }
+
+    pub fn push_hit(&mut self, x: f32, y: f32, w: f32, h: f32, target: HitTarget) {
+        self.hit_targets.push(HitRect { x, y, w, h, target });
+    }
+
+    /// Top-most hit-test for Magic Remote pointer hover and clicks.
+    pub fn hit_test(&self, px: f32, py: f32) -> Option<HitTarget> {
+        for r in self.hit_targets.iter().rev() {
+            if px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h {
+                return Some(r.target);
+            }
+        }
+        None
     }
 
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, fill: Color) {
@@ -257,6 +294,7 @@ pub struct UiAnimState {
     pub scroll_y: f32,
     pub osd_alpha: f32,
     pub focus_pop: f32,
+    pub chat_w: f32,
 }
 
 impl Default for UiAnimState {
@@ -266,29 +304,47 @@ impl Default for UiAnimState {
             scroll_y: 0.0,
             osd_alpha: 1.0,
             focus_pop: 1.0,
+            chat_w: 336.0,
         }
     }
 }
 
 impl UiAnimState {
-    pub fn step(&mut self, target_rail_w: f32, target_scroll_y: f32, target_osd: f32, dt: f32, enabled: bool) {
+    pub fn step(
+        &mut self,
+        target_rail_w: f32,
+        target_scroll_y: f32,
+        target_osd: f32,
+        target_chat_w: f32,
+        dt: f32,
+        enabled: bool,
+    ) {
         if !enabled {
             self.rail_w = target_rail_w;
             self.scroll_y = target_scroll_y;
             self.osd_alpha = target_osd;
+            self.chat_w = target_chat_w;
             self.focus_pop = 1.0;
             return;
         }
         self.rail_w = exp_damp(self.rail_w, target_rail_w, 16.0, dt);
         self.scroll_y = exp_damp(self.scroll_y, target_scroll_y, 14.0, dt);
         self.osd_alpha = exp_damp(self.osd_alpha, target_osd, 12.0, dt);
+        self.chat_w = exp_damp(self.chat_w, target_chat_w, 16.0, dt);
         self.focus_pop = exp_damp(self.focus_pop, 1.0, 18.0, dt);
     }
 
-    pub fn is_settled(&self, target_rail_w: f32, target_scroll_y: f32, target_osd: f32) -> bool {
+    pub fn is_settled(
+        &self,
+        target_rail_w: f32,
+        target_scroll_y: f32,
+        target_osd: f32,
+        target_chat_w: f32,
+    ) -> bool {
         (self.rail_w - target_rail_w).abs() < 0.4
             && (self.scroll_y - target_scroll_y).abs() < 0.4
             && (self.osd_alpha - target_osd).abs() < 0.01
+            && (self.chat_w - target_chat_w).abs() < 0.5
             && (self.focus_pop - 1.0).abs() < 0.01
     }
 }
@@ -620,6 +676,7 @@ fn render_rail(dl: &mut DrawList, rail_w: f32, state: &UiState, lang: Language) 
 
     for (idx, (icon, label, scr)) in items.iter().enumerate() {
         let y = 104.0 + idx as f32 * 64.0;
+        dl.push_hit(0.0, y, rail_w, 54.0, HitTarget::RailItem(idx));
         let active = state.screen == *scr
             || (*scr == ActiveScreen::Browse && state.screen == ActiveScreen::CategoryStreams);
         let focused = state.focus == FocusZone::Rail && state.rail_idx == idx;
@@ -694,6 +751,7 @@ fn render_stream_grid(
         if cy + card_h < 60.0 || cy > LOGICAL_H {
             continue;
         }
+        dl.push_hit(cx, cy, card_w, card_h, HitTarget::StreamCard(idx));
         let focused = state.focus == FocusZone::Content && state.grid_idx == idx;
         let pop = if focused { 3.0 * state.anim.focus_pop } else { 0.0 };
         let rx = cx - pop;
@@ -771,6 +829,7 @@ fn render_categories_grid(
         if cy + card_h < 60.0 || cy > LOGICAL_H {
             continue;
         }
+        dl.push_hit(cx, cy, card_w, card_h, HitTarget::CategoryCard(idx));
         let focused = state.focus == FocusZone::Content && state.grid_idx == idx;
         if focused {
             dl.stroked_rect(cx - 2.0, cy - 2.0, card_w + 4.0, card_h + 4.0, 12.0, theme::BG_CARD_FOCUS, theme::ACCENT_LIGHT, 3.0);
@@ -821,6 +880,7 @@ fn render_search_screen(
             let aw = 98.0;
             (x + act_i as f32 * (aw + kg), kb_y + 3.0 * (kh + kg) + 6.0, aw)
         };
+        dl.push_hit(kx, ky, bw, kh, HitTarget::SearchKey(i));
         let focused = state.focus == FocusZone::Content && !state.search_focus_results && state.search_kb_idx == i;
         let fill = if focused {
             theme::ACCENT
@@ -859,6 +919,7 @@ fn render_search_screen(
     } else {
         for (idx, st) in state.search_results.iter().take(6).enumerate() {
             let ry = 134.0 + idx as f32 * 82.0;
+            dl.push_hit(res_x, ry, res_w, 72.0, HitTarget::SearchResult(idx));
             let focused = state.focus == FocusZone::Content && state.search_focus_results && state.grid_idx == idx;
             dl.stroked_rect(
                 res_x,
@@ -917,6 +978,7 @@ fn render_settings_screen(
     let row_w = w.min(820.0);
     for (idx, (label, val)) in rows.iter().enumerate() {
         let ry = 88.0 + idx as f32 * 72.0;
+        dl.push_hit(x, ry, row_w, 60.0, HitTarget::SettingsRow(idx));
         let focused = state.focus == FocusZone::Content && state.settings_idx == idx;
         dl.stroked_rect(
             x,
@@ -940,8 +1002,14 @@ fn render_player_screen(
     s: &rusttwitch_core::i18n::Strings,
     dl: &mut DrawList,
 ) {
-    let chat_w = if cfg.chat_visible { 336.0 } else { 0.0 };
-    let video_w = LOGICAL_W - chat_w;
+    let chat_w = if cfg.animations_enabled {
+        state.anim.chat_w
+    } else if cfg.chat_visible {
+        336.0
+    } else {
+        0.0
+    };
+    let video_w = (LOGICAL_W - chat_w).clamp(800.0, LOGICAL_W);
 
     // On desktop Xvfb/SDL2, render decoded live video frame texture inside video area.
     // On LG webOS 3.5 hardware, leave alpha=0 so Starfish video plane shines through!
@@ -949,17 +1017,31 @@ fn render_player_screen(
         dl.image("__video_frame__", 0.0, 0.0, video_w, LOGICAL_H, 0.0);
     }
 
-    // Live IRCv3 + 7TV Chat Sidebar
-    if cfg.chat_visible {
+    // Live IRCv3 + 7TV Chat Sidebar (animated hide/show)
+    if chat_w > 8.0 {
         let alpha = ((cfg.chat_opacity_pct as f32 / 100.0) * 255.0).clamp(90.0, 255.0) as u8;
-        let cx = video_w;
+        let cx = LOGICAL_W - chat_w;
         dl.rect(cx, 0.0, chat_w, LOGICAL_H, 0.0, [18, 18, 22, alpha]);
         dl.rect(cx, 0.0, 1.0, LOGICAL_H, 0.0, theme::BORDER_SUBTLE);
 
-        // Chat header
-        dl.rect(cx + 1.0, 0.0, chat_w - 1.0, 48.0, 0.0, [24, 24, 30, alpha.saturating_add(20)]);
+        // Chat header with 7TV count + clickable Hide Chat chip
+        dl.rect(
+            cx + 1.0,
+            0.0,
+            chat_w - 1.0,
+            48.0,
+            0.0,
+            [24, 24, 30, alpha.saturating_add(20)],
+        );
         dl.icon(IconKind::Chat, cx + 14.0, 12.0, 22.0, theme::ACCENT_LIGHT);
         dl.text(s.chat_title, cx + 44.0, 14.0, 17.0, theme::WHITE, true);
+
+        // Clickable close/hide chat button on right edge of header
+        let close_x = cx + chat_w - 38.0;
+        dl.rect(close_x, 10.0, 28.0, 28.0, 6.0, [44, 44, 54, 230]);
+        dl.text("x", close_x + 9.0, 14.0, 16.0, theme::TEXT_PRIMARY, true);
+        dl.push_hit(close_x - 4.0, 6.0, 36.0, 36.0, HitTarget::PlayerChatToggle);
+
         let sub = if state.chat_connected {
             if state.seventv_emote_count > 0 {
                 format!("7TV: {}", state.seventv_emote_count)
@@ -970,42 +1052,54 @@ fn render_player_screen(
             s.chat_connecting.to_string()
         };
         let sw = measure_text(&sub, 12.0, false);
-        dl.text(&sub, cx + chat_w - sw - 14.0, 17.0, 12.0, theme::ACCENT_LIGHT, false);
+        dl.text(
+            &sub,
+            close_x - sw - 10.0,
+            17.0,
+            12.0,
+            theme::ACCENT_LIGHT,
+            false,
+        );
 
-        // Render newest messages bottom-up
-        let mut y = LOGICAL_H - 22.0;
-        let max_line_w = chat_w - 28.0;
+        // Render newest messages bottom-up with colored badge icons + inline 7TV/Twitch emotes
+        let mut y = LOGICAL_H - 18.0;
+        let pad_x = cx + 12.0;
+        let max_line_w = (chat_w - 24.0).max(120.0);
+        let line_h = 24.0;
+
         for msg in state.chat_messages.iter().rev() {
             if y < 60.0 {
                 break;
             }
-            let badge_prefix = badge_tag(&msg.badges);
-            let full = if badge_prefix.is_empty() {
-                format!("{}: {}", msg.author, msg.text)
-            } else {
-                format!("{badge_prefix} {}: {}", msg.author, msg.text)
-            };
-            let lines = wrap_text(&full, 14.5, max_line_w, 3);
-            let block_h = lines.len() as f32 * 20.0 + 8.0;
+            let laid_out = layout_chat_message(msg, max_line_w, 3);
+            let block_h = laid_out.lines.len() as f32 * line_h + 6.0;
             y -= block_h;
             if y < 52.0 {
                 break;
             }
-            for (li, line) in lines.iter().enumerate() {
-                let ly = y + li as f32 * 20.0;
-                if li == 0 {
-                    // Draw colored author prefix then white text
-                    if let Some((head, body)) = line.split_once(": ") {
-                        let head_s = format!("{head}: ");
-                        let head_col = [msg.color_rgb[0], msg.color_rgb[1], msg.color_rgb[2], 255];
-                        dl.text(&head_s, cx + 14.0, ly, 14.5, head_col, true);
-                        let hw = measure_text(&head_s, 14.5, true);
-                        dl.text_clipped(body, cx + 14.0 + hw, ly, 14.5, theme::TEXT_PRIMARY, false, (max_line_w - hw).max(40.0));
-                    } else {
-                        dl.text_clipped(line, cx + 14.0, ly, 14.5, theme::TEXT_PRIMARY, false, max_line_w);
+            for (li, items) in laid_out.lines.iter().enumerate() {
+                let ly = y + li as f32 * line_h;
+                let mut cur_x = pad_x;
+                for item in items {
+                    match item {
+                        ChatDrawItem::Badge(b) => {
+                            draw_chat_badge(dl, *b, cur_x, ly + 1.0);
+                            cur_x += 20.0;
+                        }
+                        ChatDrawItem::Author(name) => {
+                            let col = [msg.color_rgb[0], msg.color_rgb[1], msg.color_rgb[2], 255];
+                            dl.text(name, cur_x, ly + 2.0, 14.5, col, true);
+                            cur_x += measure_text(name, 14.5, true) + 4.0;
+                        }
+                        ChatDrawItem::Word(w) => {
+                            dl.text(w, cur_x, ly + 2.0, 14.5, theme::TEXT_PRIMARY, false);
+                            cur_x += measure_text(w, 14.5, false) + 4.0;
+                        }
+                        ChatDrawItem::Emote { url, .. } => {
+                            dl.image(url, cur_x, ly - 1.0, 22.0, 22.0, 2.0);
+                            cur_x += 26.0;
+                        }
                     }
-                } else {
-                    dl.text_clipped(line, cx + 14.0, ly, 14.5, theme::TEXT_PRIMARY, false, max_line_w);
                 }
             }
         }
@@ -1014,24 +1108,77 @@ fn render_player_screen(
     // Auto-hiding Twitch-Purple OSD
     let osd_a = (state.anim.osd_alpha * 255.0).clamp(0.0, 255.0) as u8;
     if osd_a > 6 {
-        // Top gradient bar
-        dl.gradient(0.0, 0.0, video_w, 118.0, 0.0, [14, 14, 16, (osd_a as u16 * 225 / 255) as u8], [14, 14, 16, 0]);
+        dl.gradient(
+            0.0,
+            0.0,
+            video_w,
+            118.0,
+            0.0,
+            [14, 14, 16, (osd_a as u16 * 225 / 255) as u8],
+            [14, 14, 16, 0],
+        );
         if let Some(st) = &state.active_stream {
             dl.rect(24.0, 22.0, 68.0, 24.0, 6.0, [235, 4, 0, osd_a]);
-            let pill = if state.player_paused { s.player_paused } else { s.player_live };
+            let pill = if state.player_paused {
+                s.player_paused
+            } else {
+                s.player_live
+            };
             dl.text(pill, 31.0, 26.0, 12.0, [255, 255, 255, osd_a], true);
 
             dl.text(&st.display_name, 104.0, 20.0, 24.0, [255, 255, 255, osd_a], true);
-            let meta = format!("{}  •  {} {}  •  {}", st.category_name, format_viewers(st.viewers), s.viewers_suffix, state.player_quality_label);
-            dl.text_clipped(&meta, 104.0, 49.0, 15.0, [191, 148, 255, osd_a], false, video_w - 130.0);
-            dl.text_clipped(&st.title, 24.0, 76.0, 16.0, [239, 239, 241, osd_a], false, video_w - 48.0);
+            let meta = format!(
+                "{}  •  {} {}  •  {}",
+                st.category_name,
+                format_viewers(st.viewers),
+                s.viewers_suffix,
+                state.player_quality_label
+            );
+            dl.text_clipped(
+                &meta,
+                104.0,
+                49.0,
+                15.0,
+                [191, 148, 255, osd_a],
+                false,
+                video_w - 130.0,
+            );
+            dl.text_clipped(
+                &st.title,
+                24.0,
+                76.0,
+                16.0,
+                [239, 239, 241, osd_a],
+                false,
+                video_w - 48.0,
+            );
         }
 
         // Bottom OSD controls
-        dl.gradient(0.0, LOGICAL_H - 126.0, video_w, 126.0, 0.0, [14, 14, 16, 0], [14, 14, 16, (osd_a as u16 * 235 / 255) as u8]);
-        let btns = [
-            (if state.player_paused { IconKind::Play } else { IconKind::Pause }, s.btn_play_pause),
-            (IconKind::Chat, s.btn_chat),
+        dl.gradient(
+            0.0,
+            LOGICAL_H - 126.0,
+            video_w,
+            126.0,
+            0.0,
+            [14, 14, 16, 0],
+            [14, 14, 16, (osd_a as u16 * 235 / 255) as u8],
+        );
+        let chat_btn_label = if cfg.chat_visible {
+            format!("{}: {}", s.btn_chat, s.on)
+        } else {
+            format!("{}: {}", s.btn_chat, s.off)
+        };
+        let btns: [(IconKind, &str); 5] = [
+            (
+                if state.player_paused {
+                    IconKind::Play
+                } else {
+                    IconKind::Pause
+                },
+                s.btn_play_pause,
+            ),
+            (IconKind::Chat, chat_btn_label.as_str()),
             (IconKind::Quality, state.player_quality_label.as_str()),
             (IconKind::Refresh, s.btn_refresh),
             (IconKind::Back, s.btn_back),
@@ -1053,57 +1200,150 @@ fn render_player_screen(
                 44.0,
                 10.0,
                 fill,
-                if focused { [191, 148, 255, osd_a] } else { [60, 60, 72, osd_a] },
+                if focused {
+                    [191, 148, 255, osd_a]
+                } else {
+                    [60, 60, 72, osd_a]
+                },
                 if focused { 2.0 } else { 1.0 },
             );
             dl.icon(*icon, bx + 12.0, by + 11.0, 22.0, [255, 255, 255, osd_a]);
             dl.text(*label, bx + 40.0, by + 13.0, 15.0, [255, 255, 255, osd_a], true);
+            dl.push_hit(bx, by, bw, 44.0, HitTarget::PlayerOsdButton(i));
             bx += bw + 12.0;
         }
 
         if !state.player_status_text.is_empty() {
-            dl.text(&state.player_status_text, 24.0, LOGICAL_H - 96.0, 14.0, [173, 173, 184, osd_a], false);
+            dl.text(
+                &state.player_status_text,
+                24.0,
+                LOGICAL_H - 96.0,
+                14.0,
+                [173, 173, 184, osd_a],
+                false,
+            );
         }
     }
 }
 
-fn badge_tag(badges: &[ChatBadge]) -> &'static str {
-    if badges.contains(&ChatBadge::Broadcaster) {
-        "[LIVE]"
-    } else if badges.contains(&ChatBadge::Moderator) {
-        "[MOD]"
-    } else if badges.contains(&ChatBadge::Vip) {
-        "[VIP]"
-    } else if badges.contains(&ChatBadge::Subscriber) {
-        "[SUB]"
+enum ChatDrawItem {
+    Badge(ChatBadge),
+    Author(String),
+    Word(String),
+    Emote { url: String },
+}
+
+struct LaidOutChat {
+    lines: Vec<Vec<ChatDrawItem>>,
+}
+
+fn layout_chat_message(msg: &ChatMessage, max_w: f32, max_lines: usize) -> LaidOutChat {
+    let mut lines: Vec<Vec<ChatDrawItem>> = vec![Vec::new()];
+    let mut cur_w = 0.0f32;
+
+    // 1. Badges (up to 3 colored icons)
+    for &b in msg.badges.iter().take(3) {
+        lines[0].push(ChatDrawItem::Badge(b));
+        cur_w += 20.0;
+    }
+
+    // 2. Author name
+    let author_label = format!("{}:", msg.author);
+    let aw = measure_text(&author_label, 14.5, true) + 4.0;
+    lines[0].push(ChatDrawItem::Author(author_label));
+    cur_w += aw;
+
+    // 3. Inline spans (Twitch native + 7TV emotes + text words)
+    let fallback = [ChatSpan::Text(msg.text.clone())];
+    let spans: &[ChatSpan] = if msg.spans.is_empty() {
+        &fallback
     } else {
-        ""
-    }
-}
+        &msg.spans
+    };
 
-fn wrap_text(text: &str, size: f32, max_w: f32, max_lines: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut cur = String::new();
-    for word in text.split_whitespace() {
-        let cand = if cur.is_empty() {
-            word.to_string()
-        } else {
-            format!("{cur} {word}")
-        };
-        if measure_text(&cand, size, false) <= max_w || cur.is_empty() {
-            cur = cand;
-        } else {
-            lines.push(cur);
-            if lines.len() >= max_lines {
-                return lines;
+    for sp in spans {
+        match sp {
+            ChatSpan::Emote { url, .. } => {
+                let ew = 26.0;
+                if cur_w + ew > max_w && !lines.last().unwrap().is_empty() {
+                    if lines.len() >= max_lines {
+                        break;
+                    }
+                    lines.push(Vec::new());
+                    cur_w = 0.0;
+                }
+                lines.last_mut().unwrap().push(ChatDrawItem::Emote { url: url.clone() });
+                cur_w += ew;
             }
-            cur = word.to_string();
+            ChatSpan::Text(t) => {
+                for word in t.split_whitespace() {
+                    let ww = measure_text(word, 14.5, false) + 4.0;
+                    if cur_w + ww > max_w && !lines.last().unwrap().is_empty() {
+                        if lines.len() >= max_lines {
+                            break;
+                        }
+                        lines.push(Vec::new());
+                        cur_w = 0.0;
+                    }
+                    lines.last_mut().unwrap().push(ChatDrawItem::Word(word.to_string()));
+                    cur_w += ww;
+                }
+            }
         }
     }
-    if !cur.is_empty() && lines.len() < max_lines {
-        lines.push(cur);
+
+    LaidOutChat { lines }
+}
+
+/// Draws a crisp Twitch-authentic 16x16 colored badge icon (Broadcaster, Mod, VIP, Sub, Partner, Prime, Turbo).
+fn draw_chat_badge(dl: &mut DrawList, badge: ChatBadge, x: f32, y: f32) {
+    let (bg, glyph) = match badge {
+        ChatBadge::Broadcaster => ([233, 25, 22, 255], "B"),
+        ChatBadge::Moderator => ([0, 173, 3, 255], "M"),
+        ChatBadge::Vip => ([224, 5, 185, 255], "V"),
+        ChatBadge::Subscriber => ([145, 70, 255, 255], "*"),
+        ChatBadge::Partner => ([145, 70, 255, 255], "v"),
+        ChatBadge::Premium => ([0, 153, 255, 255], "P"),
+        ChatBadge::Turbo => ([100, 65, 165, 255], "T"),
+        ChatBadge::Staff => ([48, 32, 82, 255], "S"),
+    };
+    dl.rect(x, y, 16.0, 16.0, 4.0, bg);
+    // Draw crisp geometric micro-icon for iconic badges
+    match badge {
+        ChatBadge::Broadcaster => {
+            // White camera body + lens triangle
+            dl.rect(x + 3.0, y + 5.0, 7.0, 6.0, 1.0, theme::WHITE);
+            dl.rect(x + 11.0, y + 6.0, 2.5, 4.0, 0.5, theme::WHITE);
+        }
+        ChatBadge::Moderator => {
+            // White sword cross
+            dl.rect(x + 7.0, y + 3.0, 2.0, 10.0, 0.5, theme::WHITE);
+            dl.rect(x + 4.0, y + 9.0, 8.0, 2.0, 0.5, theme::WHITE);
+        }
+        ChatBadge::Vip => {
+            // White diamond gem
+            dl.rect(x + 5.0, y + 4.0, 6.0, 2.0, 0.5, theme::WHITE);
+            dl.rect(x + 3.5, y + 6.0, 9.0, 3.0, 0.5, theme::WHITE);
+            dl.rect(x + 6.0, y + 9.0, 4.0, 3.0, 0.5, theme::WHITE);
+        }
+        ChatBadge::Subscriber => {
+            // White 4-point star
+            dl.rect(x + 7.0, y + 3.0, 2.0, 10.0, 0.5, theme::WHITE);
+            dl.rect(x + 3.0, y + 7.0, 10.0, 2.0, 0.5, theme::WHITE);
+            dl.rect(x + 5.0, y + 5.0, 6.0, 6.0, 1.0, theme::WHITE);
+        }
+        ChatBadge::Premium => {
+            // White crown
+            dl.rect(x + 3.0, y + 9.0, 10.0, 3.5, 0.5, theme::WHITE);
+            dl.rect(x + 3.0, y + 5.0, 2.0, 4.0, 0.5, theme::WHITE);
+            dl.rect(x + 7.0, y + 4.0, 2.0, 5.0, 0.5, theme::WHITE);
+            dl.rect(x + 11.0, y + 5.0, 2.0, 4.0, 0.5, theme::WHITE);
+        }
+        _ => {
+            let gw = measure_text(glyph, 11.0, true);
+            dl.text(glyph, x + (16.0 - gw) * 0.5, y + 2.0, 11.0, theme::WHITE, true);
+        }
     }
-    lines
 }
 
 #[cfg(test)]

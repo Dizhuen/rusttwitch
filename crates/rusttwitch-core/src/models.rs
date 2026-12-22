@@ -55,10 +55,20 @@ pub enum ChatBadge {
     Moderator,
     Vip,
     Subscriber,
+    Partner,
+    Premium,
+    Turbo,
     Staff,
 }
 
 /// A single parsed Twitch IRCv3 chat message.
+/// Inline run inside a rendered chat message (text or emote image).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatSpan {
+    Text(String),
+    Emote { name: String, url: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
     pub id: String,
@@ -68,6 +78,7 @@ pub struct ChatMessage {
     pub badges: Vec<ChatBadge>,
     pub is_action: bool,
     pub is_system: bool,
+    pub spans: Vec<ChatSpan>,
 }
 
 /// A 7TV v3 emote definition (global or channel set).

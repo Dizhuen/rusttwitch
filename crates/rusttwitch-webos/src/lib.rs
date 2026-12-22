@@ -13,6 +13,7 @@ pub mod starfish;
 use std::ffi::{c_void, CString};
 use std::os::raw::{c_char, c_int, c_uint};
 use std::ptr;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use rusttwitch_core::cache::ByteBoundedLru;
 use rusttwitch_core::error::{Error, Result};
@@ -51,7 +52,12 @@ const SDLK_KP_ENTER: i32 = 0x4000_0058;
 
 const SDL_QUIT: u32 = 0x100;
 const SDL_KEYDOWN: u32 = 0x300;
+const SDL_MOUSEMOTION: u32 = 0x400;
 const SDL_MOUSEBUTTONDOWN: u32 = 0x401;
+const SDL_MOUSEWHEEL: u32 = 0x403;
+
+// Latched SDL_KeyboardEvent ABI: 0 = unknown, 1 = standard, 2 = webOS 3.5 shifted
+static LATCHED_SDL_KEY_ABI: AtomicU8 = AtomicU8::new(0);
 
 extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -68,10 +74,12 @@ unsafe fn load_sym<T>(handle: *mut c_void, name: &str) -> Result<T> {
     Ok(std::mem::transmute_copy(&p))
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PlatformEvent {
-    Key(RemoteKey),
+    Key { key: RemoteKey, repeat: bool },
+    PointerMove { x: f32, y: f32 },
     PointerClick { x: f32, y: f32 },
+    Wheel { dx: i32, dy: i32 },
     Quit,
 }
 
@@ -100,6 +108,8 @@ pub struct WebOsWindow {
     swap: SdlGlSwapFn,
     poll_ev: SdlPollEventFn,
     wait_ev: SdlWaitEventTimeoutFn,
+    last_ptr_x: f32,
+    last_ptr_y: f32,
 }
 
 impl WebOsWindow {
@@ -200,6 +210,8 @@ impl WebOsWindow {
                 swap,
                 poll_ev,
                 wait_ev,
+                last_ptr_x: -100.0,
+                last_ptr_y: -100.0,
             })
         }
     }
@@ -210,9 +222,10 @@ impl WebOsWindow {
         }
     }
 
-    pub fn poll_events(&self, wait_ms: i32, out: &mut Vec<PlatformEvent>) {
+    pub fn poll_events(&mut self, wait_ms: i32, out: &mut Vec<PlatformEvent>) {
         out.clear();
         let mut raw = [0u8; 64];
+        let mut latest_motion: Option<(f32, f32)> = None;
         let first = unsafe {
             if wait_ms > 0 {
                 (self.wait_ev)(raw.as_mut_ptr(), wait_ms)
@@ -221,39 +234,87 @@ impl WebOsWindow {
             }
         };
         if first != 0 {
-            if let Some(ev) = self.decode_event(&raw) {
-                out.push(ev);
-            }
+            self.decode_event(&raw, out, &mut latest_motion);
             while unsafe { (self.poll_ev)(raw.as_mut_ptr()) } != 0 {
-                if let Some(ev) = self.decode_event(&raw) {
-                    out.push(ev);
-                }
+                self.decode_event(&raw, out, &mut latest_motion);
+            }
+        }
+        // Coalesce Magic Remote motion to latest point per frame with 3px gyro deadzone.
+        if let Some((lx, ly)) = latest_motion {
+            let dx = lx - self.last_ptr_x;
+            let dy = ly - self.last_ptr_y;
+            if dx * dx + dy * dy >= 9.0 {
+                self.last_ptr_x = lx;
+                self.last_ptr_y = ly;
+                out.push(PlatformEvent::PointerMove { x: lx, y: ly });
             }
         }
     }
 
-    fn decode_event(&self, raw: &[u8; 64]) -> Option<PlatformEvent> {
+    fn decode_event(
+        &self,
+        raw: &[u8; 64],
+        out: &mut Vec<PlatformEvent>,
+        latest_motion: &mut Option<(f32, f32)>,
+    ) {
         let ev_type = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
         match ev_type {
-            SDL_QUIT => Some(PlatformEvent::Quit),
+            SDL_QUIT => out.push(PlatformEvent::Quit),
             SDL_KEYDOWN => {
-                // Detect LG webOS broken SDL2 ABI shifted key struct
-                let webos_abi = raw[16] == 1 && raw[18] == 0 && raw[19] == 0;
-                let sym = if webos_abi {
-                    i32::from_ne_bytes([raw[24], raw[25], raw[26], raw[27]])
+                // Spotifast-verified LG webOS 3.5 latched SDL_KeyboardEvent ABI detector:
+                // On webOS 3.5 libSDL2, bytes 16..20 hold state/repeat/uninitialized padding,
+                // keysym.scancode is at 20..24, and keysym.sym is at 24..28.
+                let std_sc = i32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
+                let wos_sc = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
+                let mut abi = LATCHED_SDL_KEY_ABI.load(Ordering::Relaxed);
+                if abi == 0 {
+                    let looks_webos = (!(4..=512).contains(&std_sc)
+                        || matches!(std_sc, 0x0100 | 0x0101 | 0x0200))
+                        && (4..=1024).contains(&wos_sc);
+                    abi = if looks_webos { 2 } else { 1 };
+                    LATCHED_SDL_KEY_ABI.store(abi, Ordering::Relaxed);
+                }
+                let (scancode, sym, repeat) = if abi == 2 {
+                    let rep = raw[17] != 0;
+                    let sc = wos_sc;
+                    let sy = i32::from_ne_bytes([raw[24], raw[25], raw[26], raw[27]]);
+                    (sc, sy, rep)
                 } else {
-                    i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]])
+                    let rep = raw[13] != 0;
+                    let sc = std_sc;
+                    let sy = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
+                    (sc, sy, rep)
                 };
-                map_keycode(sym)
+                if let Some(ev) = map_keycode(scancode, sym, repeat) {
+                    out.push(ev);
+                }
             }
-            SDL_MOUSEBUTTONDOWN => {
+            SDL_MOUSEMOTION => {
                 let px = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]) as f32;
                 let py = i32::from_ne_bytes([raw[24], raw[25], raw[26], raw[27]]) as f32;
-                let lx = px * LOGICAL_W / (self.width.max(1) as f32);
-                let ly = py * LOGICAL_H / (self.height.max(1) as f32);
-                Some(PlatformEvent::PointerClick { x: lx, y: ly })
+                let lx = (px * LOGICAL_W / (self.width.max(1) as f32)).clamp(0.0, LOGICAL_W);
+                let ly = (py * LOGICAL_H / (self.height.max(1) as f32)).clamp(0.0, LOGICAL_H);
+                *latest_motion = Some((lx, ly));
             }
-            _ => None,
+            SDL_MOUSEBUTTONDOWN => {
+                // Filter strictly for primary button (Magic Remote OK / Left click == 1)
+                let button = raw[16];
+                if button == 1 {
+                    let px = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]) as f32;
+                    let py = i32::from_ne_bytes([raw[24], raw[25], raw[26], raw[27]]) as f32;
+                    let lx = (px * LOGICAL_W / (self.width.max(1) as f32)).clamp(0.0, LOGICAL_W);
+                    let ly = (py * LOGICAL_H / (self.height.max(1) as f32)).clamp(0.0, LOGICAL_H);
+                    out.push(PlatformEvent::PointerClick { x: lx, y: ly });
+                }
+            }
+            SDL_MOUSEWHEEL => {
+                let dx = i32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
+                let dy = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
+                if dx != 0 || dy != 0 {
+                    out.push(PlatformEvent::Wheel { dx, dy });
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -276,23 +337,48 @@ fn set_env_default(k: &str, v: &str) {
     }
 }
 
-pub fn map_keycode(sym: i32) -> Option<PlatformEvent> {
+/// Hardware-verified LG webOS 3.5 scancode + SDL keycode mapper (matching `spotifast`).
+pub fn map_keycode(scancode: i32, sym: i32, repeat: bool) -> Option<PlatformEvent> {
+    let from_sc = match scancode {
+        82 => Some(RemoteKey::Up),
+        81 => Some(RemoteKey::Down),
+        80 => Some(RemoteKey::Left),
+        79 => Some(RemoteKey::Right),
+        40 | 88 => Some(RemoteKey::Ok),
+        482 | 41 | 42 => Some(RemoteKey::Back),
+        486 | 403 => Some(RemoteKey::Red),
+        487 | 404 => Some(RemoteKey::Green),
+        488 | 405 => Some(RemoteKey::Yellow),
+        489 | 406 => Some(RemoteKey::Blue),
+        450 | 452 | 454 | 455 | 415 | 261 | 72 => Some(RemoteKey::PlayPause),
+        _ => None,
+    };
+    if let Some(key) = from_sc {
+        return Some(PlatformEvent::Key { key, repeat });
+    }
+
     match sym {
         WEBOS_KEY_EXIT | SDLK_Q => Some(PlatformEvent::Quit),
-        WEBOS_KEY_BACK | SDLK_ESCAPE | SDLK_BACKSPACE => Some(PlatformEvent::Key(RemoteKey::Back)),
-        SDLK_UP => Some(PlatformEvent::Key(RemoteKey::Up)),
-        SDLK_DOWN => Some(PlatformEvent::Key(RemoteKey::Down)),
-        SDLK_LEFT => Some(PlatformEvent::Key(RemoteKey::Left)),
-        SDLK_RIGHT => Some(PlatformEvent::Key(RemoteKey::Right)),
-        SDLK_RETURN | SDLK_KP_ENTER => Some(PlatformEvent::Key(RemoteKey::Ok)),
-        WEBOS_KEY_PLAY | WEBOS_KEY_PAUSE | SDLK_SPACE => {
-            Some(PlatformEvent::Key(RemoteKey::PlayPause))
+        WEBOS_KEY_BACK | SDLK_ESCAPE | SDLK_BACKSPACE => {
+            Some(PlatformEvent::Key { key: RemoteKey::Back, repeat })
         }
-        WEBOS_KEY_BLUE | SDLK_C | SDLK_B => Some(PlatformEvent::Key(RemoteKey::Blue)),
-        WEBOS_KEY_RED => Some(PlatformEvent::Key(RemoteKey::Red)),
-        WEBOS_KEY_GREEN => Some(PlatformEvent::Key(RemoteKey::Green)),
-        WEBOS_KEY_YELLOW => Some(PlatformEvent::Key(RemoteKey::Yellow)),
-        WEBOS_KEY_INFO | SDLK_I => Some(PlatformEvent::Key(RemoteKey::Info)),
+        SDLK_UP => Some(PlatformEvent::Key { key: RemoteKey::Up, repeat }),
+        SDLK_DOWN => Some(PlatformEvent::Key { key: RemoteKey::Down, repeat }),
+        SDLK_LEFT => Some(PlatformEvent::Key { key: RemoteKey::Left, repeat }),
+        SDLK_RIGHT => Some(PlatformEvent::Key { key: RemoteKey::Right, repeat }),
+        SDLK_RETURN | SDLK_KP_ENTER => {
+            Some(PlatformEvent::Key { key: RemoteKey::Ok, repeat })
+        }
+        WEBOS_KEY_PLAY | WEBOS_KEY_PAUSE | SDLK_SPACE => {
+            Some(PlatformEvent::Key { key: RemoteKey::PlayPause, repeat })
+        }
+        WEBOS_KEY_BLUE | SDLK_C | SDLK_B => {
+            Some(PlatformEvent::Key { key: RemoteKey::Blue, repeat })
+        }
+        WEBOS_KEY_RED => Some(PlatformEvent::Key { key: RemoteKey::Red, repeat }),
+        WEBOS_KEY_GREEN => Some(PlatformEvent::Key { key: RemoteKey::Green, repeat }),
+        WEBOS_KEY_YELLOW => Some(PlatformEvent::Key { key: RemoteKey::Yellow, repeat }),
+        WEBOS_KEY_INFO | SDLK_I => Some(PlatformEvent::Key { key: RemoteKey::Info, repeat }),
         _ => None,
     }
 }
@@ -949,14 +1035,18 @@ mod tests {
 
     #[test]
     fn maps_webos_remote_keys_correctly() {
-        assert!(matches!(map_keycode(WEBOS_KEY_EXIT), Some(PlatformEvent::Quit)));
-        assert!(matches!(
-            map_keycode(WEBOS_KEY_BACK),
-            Some(PlatformEvent::Key(RemoteKey::Back))
-        ));
-        assert!(matches!(
-            map_keycode(WEBOS_KEY_BLUE),
-            Some(PlatformEvent::Key(RemoteKey::Blue))
-        ));
+        assert_eq!(map_keycode(0, WEBOS_KEY_EXIT, false), Some(PlatformEvent::Quit));
+        assert_eq!(
+            map_keycode(482, 0, false),
+            Some(PlatformEvent::Key { key: RemoteKey::Back, repeat: false })
+        );
+        assert_eq!(
+            map_keycode(489, 0, false),
+            Some(PlatformEvent::Key { key: RemoteKey::Blue, repeat: false })
+        );
+        assert_eq!(
+            map_keycode(0, WEBOS_KEY_BACK, false),
+            Some(PlatformEvent::Key { key: RemoteKey::Back, repeat: false })
+        );
     }
 }

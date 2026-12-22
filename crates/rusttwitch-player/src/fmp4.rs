@@ -46,6 +46,8 @@ impl Default for TrackMeta {
 pub struct LiveFmp4Demuxer {
     tracks: Vec<TrackMeta>,
     base_pts_ns: Option<i64>,
+    pts_offset_ns: i64,
+    last_pts_ns: i64,
     pub audio_sample_rate: u32,
     pub audio_channels: u32,
 }
@@ -61,6 +63,8 @@ impl LiveFmp4Demuxer {
         Self {
             tracks: Vec::new(),
             base_pts_ns: None,
+            pts_offset_ns: 0,
+            last_pts_ns: 0,
             audio_sample_rate: 48_000,
             audio_channels: 2,
         }
@@ -68,6 +72,19 @@ impl LiveFmp4Demuxer {
 
     pub fn is_initialized(&self) -> bool {
         !self.tracks.is_empty()
+    }
+
+    /// Resets timeline state when switching init segments (`#EXT-X-MAP`) or reopening Starfish.
+    pub fn reset_timeline(&mut self) {
+        self.base_pts_ns = None;
+        self.pts_offset_ns = 0;
+        self.last_pts_ns = 0;
+    }
+
+    /// Rebases PTS monotonically across an in-session `#EXT-X-DISCONTINUITY`.
+    pub fn on_discontinuity(&mut self) {
+        self.base_pts_ns = None;
+        self.pts_offset_ns = self.last_pts_ns.saturating_add(33_333_333);
     }
 
     /// Parses an `#EXT-X-MAP` initialization segment (`ftyp` + `moov`).
@@ -163,6 +180,7 @@ impl LiveFmp4Demuxer {
                 continue;
             }
             let mut track_id = 0u32;
+            let mut tfhd_base_data_offset: Option<u64> = None;
             let mut tfhd_def_dur = 0u32;
             let mut tfhd_def_sz = 0u32;
             let mut base_decode_time = 0u64;
@@ -174,8 +192,9 @@ impl LiveFmp4Demuxer {
                         let flags = be_u24(sp, 1);
                         track_id = be_u32(sp, 4);
                         let mut p = 8usize;
-                        if (flags & 0x000001) != 0 {
-                            p += 8; // base_data_offset
+                        if (flags & 0x000001) != 0 && p + 8 <= sp.len() {
+                            tfhd_base_data_offset = Some(be_u64(sp, p));
+                            p += 8;
                         }
                         if (flags & 0x000002) != 0 {
                             p += 4; // sample_description_index
@@ -254,8 +273,11 @@ impl LiveFmp4Demuxer {
 
                 // Resolve sample payload starting offset in full_seg (if data_offset present)
                 // or sequential cursor inside mdat_payload.
+                let base_off = tfhd_base_data_offset
+                    .map(|v| v as isize)
+                    .unwrap_or(moof_start as isize);
                 let mut seg_cursor: Option<usize> = data_offset.and_then(|doff| {
-                    let abs = moof_start as isize + doff as isize;
+                    let abs = base_off + doff as isize;
                     if abs >= 0 && (abs as usize) <= full_seg.len() {
                         Some(abs as usize)
                     } else {
@@ -325,7 +347,13 @@ impl LiveFmp4Demuxer {
                     let raw_pts_ns =
                         ((pts_ticks as i128) * 1_000_000_000i128 / timescale as i128) as i64;
                     let base = *self.base_pts_ns.get_or_insert(raw_pts_ns);
-                    let pts_ns = raw_pts_ns.saturating_sub(base).max(0);
+                    let pts_ns = raw_pts_ns
+                        .saturating_sub(base)
+                        .saturating_add(self.pts_offset_ns)
+                        .max(0);
+                    if pts_ns > self.last_pts_ns {
+                        self.last_pts_ns = pts_ns;
+                    }
                     cur_dts = cur_dts.saturating_add(dur as u64);
 
                     if let Some(raw) = sample_slice {
@@ -437,7 +465,60 @@ fn parse_minf(minf: &[u8], meta: &mut TrackMeta) {
                     if sr >= 8000 {
                         meta.audio_sample_rate = sr;
                     }
+                    for (cb, cp) in iter_boxes(&ep[28..]) {
+                        if &cb == b"esds" {
+                            parse_esds_aac(cp, meta);
+                        }
+                    }
                 }
+            }
+        }
+    }
+}
+
+
+fn parse_esds_aac(esds: &[u8], meta: &mut TrackMeta) {
+    // FullBox header (4 bytes), then ISO 14496-1 ES_Descriptor -> DecoderConfigDescriptor -> DecoderSpecificInfo (tag 0x05).
+    if esds.len() < 10 {
+        return;
+    }
+    let b = &esds[4..];
+    for i in 0..b.len().saturating_sub(4) {
+        if b[i] == 0x05 {
+            // Skip expandable length (1..4 bytes with MSB continuation bit)
+            let mut p = i + 1;
+            let mut len = 0usize;
+            for _ in 0..4 {
+                if p >= b.len() {
+                    return;
+                }
+                let byte = b[p];
+                p += 1;
+                len = (len << 7) | (byte & 0x7F) as usize;
+                if (byte & 0x80) == 0 {
+                    break;
+                }
+            }
+            if len >= 2 && p + 2 <= b.len() {
+                let asc0 = b[p];
+                let asc1 = b[p + 1];
+                let aot = (asc0 >> 3) & 0x1F;
+                let freq_idx = ((asc0 & 0x07) << 1) | ((asc1 >> 7) & 0x01);
+                let ch = (asc1 >> 3) & 0x0F;
+                const SR: [u32; 13] = [
+                    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000,
+                    12_000, 11_025, 8_000, 7_350,
+                ];
+                if (1..=4).contains(&aot) {
+                    meta.audio_object_type = aot;
+                }
+                if (freq_idx as usize) < SR.len() {
+                    meta.audio_sample_rate = SR[freq_idx as usize];
+                }
+                if (1..=7).contains(&ch) {
+                    meta.audio_channels = ch as u32;
+                }
+                return;
             }
         }
     }

@@ -1,7 +1,6 @@
 //! Background workers: 2-worker ThumbnailLoader, Live HLS+Starfish/Desktop player, and IRCv3+7TV chat.
 
 use std::collections::{HashSet, VecDeque};
-// WebSocket IRC uses TwitchWsClient directly
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -36,7 +35,7 @@ pub enum AsyncMsg {
     VideoFrame(VideoFrame),
 }
 
-/// Hard-capped 2-worker thumbnail loader with 24 MB disk cache (AGENTS.md Invariant #3.4).
+/// Hard-capped 2-worker thumbnail & emote loader with 24 MB disk cache (AGENTS.md Invariant #3.4).
 pub struct ThumbnailLoader {
     queue: Arc<(Mutex<VecDeque<String>>, Condvar)>,
     in_flight: Arc<Mutex<HashSet<String>>>,
@@ -188,7 +187,14 @@ impl ActivePlayback {
         let tx_hls = tx.clone();
         let login = stream.login.clone();
         let hls_handle = thread::spawn(move || {
-            run_live_hls_worker(http_hls, login, preferred_quality, stop_hls, paused_hls, tx_hls);
+            run_live_hls_worker(
+                http_hls,
+                login,
+                preferred_quality,
+                stop_hls,
+                paused_hls,
+                tx_hls,
+            );
         });
 
         // 2. Spawn live IRCv3 + 7TV thread (using zero-ring TlsTcpStream)
@@ -244,17 +250,19 @@ fn run_live_hls_worker(
         }
     };
 
-    let master_resp = match http.execute(&HttpRequest::get(pat.master_playlist_url.clone()).with_timeout_ms(10_000)) {
-        Ok(r) if r.status == 200 => r,
-        Ok(r) => {
-            let _ = tx.send(AsyncMsg::PlayerStatus(format!("Usher HTTP {}", r.status)));
-            return;
-        }
-        Err(e) => {
-            let _ = tx.send(AsyncMsg::PlayerStatus(format!("Usher error: {e}")));
-            return;
-        }
-    };
+    let master_resp =
+        match http.execute(&HttpRequest::get(pat.master_playlist_url.clone()).with_timeout_ms(10_000))
+        {
+            Ok(r) if r.status == 200 => r,
+            Ok(r) => {
+                let _ = tx.send(AsyncMsg::PlayerStatus(format!("Usher HTTP {}", r.status)));
+                return;
+            }
+            Err(e) => {
+                let _ = tx.send(AsyncMsg::PlayerStatus(format!("Usher error: {e}")));
+                return;
+            }
+        };
 
     let master_text = match master_resp.text() {
         Ok(t) => t,
@@ -296,6 +304,7 @@ fn run_live_hls_worker(
     let mut samples: Vec<EsSample> = Vec::new();
     let mut v_queue: VecDeque<EsSample> = VecDeque::new();
     let mut a_queue: VecDeque<EsSample> = VecDeque::new();
+    let mut wait_for_idr = true;
     let mut last_seq: Option<u64> = None;
     let mut last_play_retry = Instant::now();
     let mut last_paused = false;
@@ -318,20 +327,21 @@ fn run_live_hls_worker(
             continue;
         }
 
-        let media_resp = match http.execute(&HttpRequest::get(selected.url.clone()).with_timeout_ms(8_000)) {
-            Ok(r) if r.status == 200 => r,
-            Ok(r) => {
-                if r.status == 403 || r.status == 410 {
-                    http.reset_connections();
+        let media_resp =
+            match http.execute(&HttpRequest::get(selected.url.clone()).with_timeout_ms(8_000)) {
+                Ok(r) if r.status == 200 => r,
+                Ok(r) => {
+                    if r.status == 403 || r.status == 410 {
+                        http.reset_connections();
+                    }
+                    thread::sleep(Duration::from_millis(800));
+                    continue;
                 }
-                thread::sleep(Duration::from_millis(800));
-                continue;
-            }
-            Err(_) => {
-                thread::sleep(Duration::from_millis(800));
-                continue;
-            }
-        };
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(800));
+                    continue;
+                }
+            };
 
         let m3u8 = match media_resp.text() {
             Ok(t) => t,
@@ -340,10 +350,29 @@ fn run_live_hls_worker(
         let pl = parse_media_playlist(&m3u8, &selected.url);
         if let Some(ref map_url) = pl.map_uri {
             if loaded_map_uri.as_deref() != Some(map_url.as_str()) {
-                if let Ok(resp) = http.execute(&HttpRequest::get(map_url.clone()).with_timeout_ms(8_000)) {
+                if let Ok(resp) =
+                    http.execute(&HttpRequest::get(map_url.clone()).with_timeout_ms(8_000))
+                {
                     if resp.status == 200 && !resp.body.is_empty() {
+                        let is_transition = loaded_map_uri.is_some();
                         let ok = fmp4_demux.parse_init(&resp.body);
-                        logger::log_line("INFO", "player", &format!("Loaded CMAF init segment ({}B, tracks_ok={ok})", resp.body.len()));
+                        logger::log_line(
+                            "INFO",
+                            "player",
+                            &format!(
+                                "Loaded CMAF init segment ({}B, tracks_ok={ok}, transition={is_transition})",
+                                resp.body.len()
+                            ),
+                        );
+                        if is_transition {
+                            // Ad -> live (or mid-roll) init segment change: drop old Starfish
+                            // session and rebase PTS so new SPS/PPS & timescale decode cleanly.
+                            v_queue.clear();
+                            a_queue.clear();
+                            fmp4_demux.reset_timeline();
+                            starfish = None;
+                            wait_for_idr = true;
+                        }
                         if let Some(dec) = &desktop_dec {
                             dec.push_ts_chunk(resp.body);
                         }
@@ -377,17 +406,22 @@ fn run_live_hls_worker(
             last_seq = Some(seg.seq);
             fetched_any = true;
 
-            let seg_bytes = match http.execute(&HttpRequest::get(seg.url.clone()).with_timeout_ms(8_000)) {
-                Ok(r) if r.status == 200 => r.body,
-                _ => continue,
-            };
+            let seg_bytes =
+                match http.execute(&HttpRequest::get(seg.url.clone()).with_timeout_ms(8_000)) {
+                    Ok(r) if r.status == 200 => r.body,
+                    _ => continue,
+                };
 
             if let Some(dec) = &desktop_dec {
                 dec.push_ts_chunk(seg_bytes.clone());
                 if let Some(frame) = dec.poll_latest_frame() {
                     if !logged_first_frame {
                         logged_first_frame = true;
-                        logger::log_line("INFO", "player", &format!("First desktop video frame {}x{}", frame.width, frame.height));
+                        logger::log_line(
+                            "INFO",
+                            "player",
+                            &format!("First desktop video frame {}x{}", frame.width, frame.height),
+                        );
                     }
                     let _ = tx.send(AsyncMsg::VideoFrame(frame));
                 }
@@ -396,22 +430,61 @@ fn run_live_hls_worker(
             if use_starfish {
                 samples.clear();
                 let is_ts = seg_bytes.first().copied() == Some(0x47);
-                if is_ts {
-                    if seg.discontinuity {
+                if seg.discontinuity && starfish.is_some() {
+                    logger::log_line(
+                        "INFO",
+                        "player",
+                        "HLS #EXT-X-DISCONTINUITY — resetting Starfish session & waiting for IDR",
+                    );
+                    v_queue.clear();
+                    a_queue.clear();
+                    starfish = None;
+                    wait_for_idr = true;
+                    if is_ts {
                         demux.on_discontinuity(&mut samples);
+                        samples.clear();
+                    } else {
+                        fmp4_demux.on_discontinuity();
                     }
+                }
+
+                if is_ts {
                     demux.push_ts(&seg_bytes, &mut samples);
                     demux.flush(&mut samples);
                 } else if fmp4_demux.is_initialized() {
                     fmp4_demux.parse_segment(&seg_bytes, &mut samples);
                 }
+
+                for s in samples.drain(..) {
+                    match s.kind {
+                        EsKind::VideoH264 => {
+                            if wait_for_idr {
+                                if !s.is_keyframe {
+                                    continue;
+                                }
+                                wait_for_idr = false;
+                            }
+                            if v_queue.len() < 480 {
+                                v_queue.push_back(s);
+                            }
+                        }
+                        EsKind::AudioAac => {
+                            if !wait_for_idr && a_queue.len() < 900 {
+                                a_queue.push_back(s);
+                            }
+                        }
+                    }
+                }
+
                 let (sr, ch) = if is_ts {
                     (demux.audio_sample_rate, demux.audio_channels)
                 } else {
                     (fmp4_demux.audio_sample_rate, fmp4_demux.audio_channels)
                 };
 
-                if starfish.is_none() && !samples.is_empty() {
+                // Open Starfish ONLY once we have an IDR video frame ready, and ALWAYS lock
+                // AcbAPI display window to 1920x1080 fullscreen so quality switches never shrink/shift.
+                if starfish.is_none() && !wait_for_idr && !v_queue.is_empty() {
                     if let Ok(sf) = StarfishSession::open(
                         "org.rusttwitch.app",
                         selected.width.max(1280),
@@ -419,29 +492,15 @@ fn run_live_hls_worker(
                         selected.fps.max(30.0),
                         sr,
                         ch,
-                        1280,
-                        720,
+                        1920,
+                        1080,
                     ) {
                         starfish = Some(sf);
                     }
                 }
 
-                for s in samples.drain(..) {
-                    match s.kind {
-                        EsKind::VideoH264 => {
-                            if v_queue.len() < 480 {
-                                v_queue.push_back(s);
-                            }
-                        }
-                        EsKind::AudioAac => {
-                            if a_queue.len() < 900 {
-                                a_queue.push_back(s);
-                            }
-                        }
-                    }
-                }
-
-                // Drain queues into Starfish with BufferFull backpressure
+                // Drain queues into Starfish with BufferFull backpressure & error recovery
+                let mut need_reopen = false;
                 if let Some(sf) = starfish.as_mut() {
                     let drain_deadline = Instant::now() + Duration::from_millis(1200);
                     while (!v_queue.is_empty() || !a_queue.is_empty())
@@ -449,7 +508,17 @@ fn run_live_hls_worker(
                         && Instant::now() < drain_deadline
                     {
                         sf.poll_display();
-                        if !sf.is_playing() && last_play_retry.elapsed() > Duration::from_millis(250)
+                        if sf.error_count() > 0 {
+                            logger::log_line(
+                                "WARN",
+                                "player",
+                                "Starfish decoder reported error — scheduling clean reopen",
+                            );
+                            need_reopen = true;
+                            break;
+                        }
+                        if !sf.is_playing()
+                            && last_play_retry.elapsed() > Duration::from_millis(250)
                         {
                             sf.play();
                             last_play_retry = Instant::now();
@@ -472,6 +541,13 @@ fn run_live_hls_worker(
                         }
                     }
                 }
+                if need_reopen {
+                    v_queue.clear();
+                    a_queue.clear();
+                    fmp4_demux.reset_timeline();
+                    starfish = None;
+                    wait_for_idr = true;
+                }
             }
         }
 
@@ -486,7 +562,11 @@ fn run_live_hls_worker(
                 if let Some(frame) = dec.poll_latest_frame() {
                     if !logged_first_frame {
                         logged_first_frame = true;
-                        logger::log_line("INFO", "player", &format!("First desktop video frame {}x{}", frame.width, frame.height));
+                        logger::log_line(
+                            "INFO",
+                            "player",
+                            &format!("First desktop video frame {}x{}", frame.width, frame.height),
+                        );
                     }
                     let _ = tx.send(AsyncMsg::VideoFrame(frame));
                 }
@@ -544,7 +624,9 @@ fn run_live_irc_worker(
                         IrcEvent::Ping(tok) => {
                             let _ = ws.send_text(&format!("PONG :{tok}"));
                         }
-                        IrcEvent::Message(msg) => {
+                        IrcEvent::Message(mut msg) => {
+                            // Merge Twitch native emotes with 7TV global + channel emotes
+                            msg.spans = seventv.apply_to_spans(&msg.spans, &msg.text);
                             msg_count += 1;
                             if msg_count == 1 {
                                 logger::log_line(

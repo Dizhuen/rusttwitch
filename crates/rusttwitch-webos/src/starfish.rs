@@ -24,6 +24,7 @@ const RTLD_LAZY: c_int = 1;
 
 const SF_EVENT_FRAME_READY: c_int = 0x00;
 const SF_EVENT_ERROR: c_int = 0x12;
+const SF_EVENT_ERROR_TEXT: c_int = 0x13;
 const SF_EVENT_PRELOAD_COMPLETED: c_int = 0x15;
 const SF_EVENT_LOADED: c_int = 0x16;
 const SF_EVENT_UNLOADED: c_int = 0x17;
@@ -61,7 +62,7 @@ struct LegacyStdString {
 
 type SfCallbackWithData = unsafe extern "C" fn(c_int, i64, *const c_char, *mut c_void);
 type SfCallbackLegacy = unsafe extern "C" fn(c_int, i64, *const c_char);
-type AcbCallback = unsafe extern "C" fn(c_long, c_long, c_long, c_long, *const c_char);
+type AcbCallback = unsafe extern "C" fn(c_long, c_long, c_long, c_long, c_long, *const c_char);
 
 type CtorUidFn = unsafe extern "C" fn(*mut c_void, *const c_char);
 type CtorVoidFn = unsafe extern "C" fn(*mut c_void);
@@ -142,7 +143,7 @@ impl Default for DecoderStatus {
 
 static SF_NEXT_TOKEN: AtomicUsize = AtomicUsize::new(1);
 static SF_CALLBACK_SLOTS: Mutex<Vec<(usize, Arc<DecoderStatus>)>> = Mutex::new(Vec::new());
-static ACB_DISPLAY_READY: AtomicU32 = AtomicU32::new(0);
+static ACB_READY_ID: AtomicI64 = AtomicI64::new(-1);
 
 fn register_status_slot(status: Arc<DecoderStatus>) -> usize {
     let tok = SF_NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
@@ -179,7 +180,7 @@ fn dispatch_sf_event(status: &DecoderStatus, event: c_int, value: i64) {
         SF_EVENT_UNLOADED => {
             status.unloaded.store(1, Ordering::Release);
         }
-        SF_EVENT_ERROR => {
+        SF_EVENT_ERROR | SF_EVENT_ERROR_TEXT => {
             status.error_count.fetch_add(1, Ordering::Relaxed);
         }
         SF_EVENT_END_OF_STREAM => {}
@@ -214,14 +215,16 @@ unsafe extern "C" fn sf_cb_legacy(event: c_int, value: i64, _info: *const c_char
 }
 
 unsafe extern "C" fn acb_display_callback(
-    _acb_id: c_long,
+    acb_id: c_long,
     _task_id: c_long,
     event: c_long,
     app_state: c_long,
-    _play_state_or_info: *const c_char,
+    play_state: c_long,
+    _reply: *const c_char,
 ) {
-    if event == 1 && app_state == ACB_APP_FOREGROUND {
-        ACB_DISPLAY_READY.store(1, Ordering::Release);
+    if event == 1 && app_state == ACB_APP_FOREGROUND && play_state == ACB_PLAY_LOADED {
+        #[allow(clippy::unnecessary_cast)]
+        ACB_READY_ID.store(acb_id as i64, Ordering::Release);
     }
 }
 
@@ -395,31 +398,29 @@ impl StarfishSession {
                 .unwrap_or_default()
         };
 
-        let mut acb_id: c_long = 0;
-        ACB_DISPLAY_READY.store(0, Ordering::SeqCst);
+        let mut acb_id: c_long = -1;
+        ACB_READY_ID.store(-1, Ordering::SeqCst);
         if let Some(a) = acb {
             unsafe {
-                acb_id = (a.create)();
-                if acb_id > 0 {
+                let id = (a.create)();
+                if id >= 0 {
                     let app_c = CString::new(app_id).unwrap_or_else(|_| CString::new("org.rusttwitch.app").unwrap());
-                    let _ = (a.initialize)(acb_id, 10, app_c.as_ptr(), acb_display_callback);
-                    if !media_id.is_empty() {
-                        if let Some(set_mid) = a.set_media_id {
-                            if let Ok(mid_c) = CString::new(media_id.as_str()) {
-                                let _ = set_mid(acb_id, mid_c.as_ptr());
+                    if (a.initialize)(id, 10, app_c.as_ptr(), acb_display_callback) {
+                        acb_id = id;
+                        if !media_id.is_empty() {
+                            if let Some(set_mid) = a.set_media_id {
+                                if let Ok(mid_c) = CString::new(media_id.as_str()) {
+                                    let _ = set_mid(acb_id, mid_c.as_ptr());
+                                }
                             }
                         }
+                        let mut task: c_long = 0;
+                        let dw = display_w.max(1920) as c_long;
+                        let dh = display_h.max(1080) as c_long;
+                        let _ = (a.set_display_window)(acb_id, 0, 0, dw, dh, true, &mut task);
+                    } else {
+                        (a.destroy)(id);
                     }
-                    let mut task: c_long = 0;
-                    let _ = (a.set_display_window)(
-                        acb_id,
-                        0,
-                        0,
-                        display_w.max(320) as c_long,
-                        display_h.max(180) as c_long,
-                        display_w >= 1280,
-                        &mut task,
-                    );
                 }
             }
         }
@@ -474,7 +475,7 @@ impl StarfishSession {
 
     pub fn poll_display(&mut self) {
         let a = match self.acb {
-            Some(a) if self.acb_id > 0 => a,
+            Some(a) if self.acb_id >= 0 => a,
             _ => return,
         };
         if !self.acb_loaded_sent && self.status.loaded.load(Ordering::Acquire) == 1 {
@@ -489,7 +490,11 @@ impl StarfishSession {
         }
         if self.acb_loaded_sent
             && !self.acb_playing_sent
-            && ACB_DISPLAY_READY.load(Ordering::Acquire) == 1
+            && {
+                #[allow(clippy::unnecessary_cast)]
+                let id64 = self.acb_id as i64;
+                ACB_READY_ID.load(Ordering::Acquire) == id64
+            }
         {
             self.acb_playing_sent = true;
             unsafe {
@@ -505,13 +510,17 @@ impl StarfishSession {
                 }
                 let mut task: c_long = 0;
                 let _ = (a.set_state)(self.acb_id, ACB_APP_FOREGROUND, ACB_PLAY_PLAYING, &mut task);
+                // Re-assert 1920x1080 fullscreen plane after PLAYING so quality switches
+                // never shrink or shift the hardware video rectangle on LG webOS 3.5.
+                let mut dtask: c_long = 0;
+                let _ = (a.set_display_window)(self.acb_id, 0, 0, 1920, 1080, true, &mut dtask);
             }
         }
     }
 
     pub fn set_display_window(&mut self, w: u32, h: u32, fullscreen: bool) {
         if let Some(a) = self.acb {
-            if self.acb_id > 0 {
+            if self.acb_id >= 0 {
                 let mut task: c_long = 0;
                 unsafe {
                     let _ = (a.set_display_window)(
@@ -599,6 +608,10 @@ impl StarfishSession {
         unsafe { (self.sf.pause)(obj) }
     }
 
+    pub fn error_count(&self) -> u32 {
+        self.status.error_count.load(Ordering::Relaxed)
+    }
+
     pub fn is_playing(&self) -> bool {
         self.status.playing.load(Ordering::Acquire) == 1
     }
@@ -615,7 +628,7 @@ impl Drop for StarfishSession {
             thread::sleep(Duration::from_millis(10));
         }
         if let Some(a) = self.acb {
-            if self.acb_id > 0 {
+            if self.acb_id >= 0 {
                 let mut task: c_long = 0;
                 unsafe {
                     let _ = (a.set_state)(

@@ -2,7 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::models::{ChatBadge, ChatMessage};
+use crate::models::{ChatBadge, ChatMessage, ChatSpan};
 
 pub const TWITCH_IRC_HOST: &str = "irc.chat.twitch.tv";
 pub const TWITCH_IRC_TLS_PORT: u16 = 6697;
@@ -95,6 +95,7 @@ pub fn parse_irc_line(raw: &str) -> IrcEvent {
             let mut display_name = String::new();
             let mut color_rgb: Option<[u8; 3]> = None;
             let mut badges = Vec::new();
+            let mut twitch_emotes_tag = "";
 
             if !tags_str.is_empty() {
                 for kv in tags_str.split(';') {
@@ -109,6 +110,9 @@ pub fn parse_irc_line(raw: &str) -> IrcEvent {
                             }
                             "badges" if !v.is_empty() => {
                                 parse_badges(v, &mut badges);
+                            }
+                            "emotes" if !v.is_empty() => {
+                                twitch_emotes_tag = v;
                             }
                             _ => {}
                         }
@@ -139,6 +143,7 @@ pub fn parse_irc_line(raw: &str) -> IrcEvent {
                 id: msg_id,
                 author: display_name,
                 color_rgb: color,
+                spans: build_twitch_emote_spans(&text, twitch_emotes_tag),
                 text,
                 badges,
                 is_action,
@@ -359,6 +364,63 @@ impl TwitchWsClient {
             }
         }
     }
+}
+
+
+fn build_twitch_emote_spans(text: &str, emotes_tag: &str) -> Vec<ChatSpan> {
+    if emotes_tag.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut ranges: Vec<(usize, usize, String)> = Vec::new();
+    for entry in emotes_tag.split('/') {
+        let Some((id, spans_str)) = entry.split_once(':') else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        for span in spans_str.split(',') {
+            let Some((s, e)) = span.split_once('-') else {
+                continue;
+            };
+            if let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>()) {
+                if start <= end && end < chars.len() {
+                    ranges.push((start, end, id.to_string()));
+                }
+            }
+        }
+    }
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    ranges.sort_by_key(|r| r.0);
+    let mut out = Vec::new();
+    let mut cur = 0usize;
+    for (start, end, id) in ranges {
+        if start < cur {
+            continue;
+        }
+        if start > cur {
+            let seg: String = chars[cur..start].iter().collect();
+            if !seg.trim().is_empty() {
+                out.push(ChatSpan::Text(seg.trim().to_string()));
+            }
+        }
+        let name: String = chars[start..=end].iter().collect();
+        out.push(ChatSpan::Emote {
+            name,
+            url: format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/static/dark/1.0"),
+        });
+        cur = end + 1;
+    }
+    if cur < chars.len() {
+        let seg: String = chars[cur..].iter().collect();
+        if !seg.trim().is_empty() {
+            out.push(ChatSpan::Text(seg.trim().to_string()));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

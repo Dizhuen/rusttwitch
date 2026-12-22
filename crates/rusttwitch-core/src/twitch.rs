@@ -371,12 +371,17 @@ pub fn fetch_playback_access_token(http: &dyn HttpClient, login: &str) -> Result
         return Err(Error::Api(format!("invalid channel login: {login}")));
     }
 
-    let (val, sig, used_embed) = match request_pat(http, &clean, "site") {
-        Ok((v, s, false)) => (v, s, false),
-        _ => {
-            let (v, s, _) = request_pat(http, &clean, "embed")?;
-            (v, s, true)
-        }
+    // Prefer `embed` (Streamlink default: avoids/minimizes web pre-roll stitched ads while
+    // keeping H.264), then `frontpage`, falling back to `site`.
+    let (val, sig, used_embed) = match request_pat(http, &clean, "embed") {
+        Ok((v, s, false)) => (v, s, true),
+        _ => match request_pat(http, &clean, "frontpage") {
+            Ok((v, s, false)) => (v, s, true),
+            _ => {
+                let (v, s, _) = request_pat(http, &clean, "site")?;
+                (v, s, false)
+            }
+        },
     };
 
     let master_playlist_url = build_usher_live_url(&clean, &val, &sig);

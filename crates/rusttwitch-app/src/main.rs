@@ -13,23 +13,27 @@ mod handlers;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rusttwitch_core::config::AppConfig;
 use rusttwitch_core::http::{CurlHttpClient, HttpClient, MockHttpClient};
 use rusttwitch_core::i18n::strings;
 use rusttwitch_core::jpeg::RgbaImage;
 use rusttwitch_core::logger;
-use rusttwitch_core::models::{ChatBadge, ChatMessage, StreamInfo};
+use rusttwitch_core::models::{ChatBadge, ChatMessage, ChatSpan, StreamInfo};
 use rusttwitch_core::twitch;
 use rusttwitch_ui::software::{render_to_png, write_uncompressed_png};
 use rusttwitch_ui::{
-    build_draw_list, ActiveScreen, DrawList, FocusZone, RemoteKey, UiState, LOGICAL_H, LOGICAL_W,
+    build_draw_list, ActiveScreen, DrawList, FocusZone, HitTarget, RemoteKey, UiState, LOGICAL_H,
+    LOGICAL_W,
 };
 use rusttwitch_webos::{Gles2Renderer, PlatformEvent, WebOsWindow};
 
 use crate::devmode::DevModeServer;
 use crate::handlers::{ActivePlayback, AsyncMsg, ThumbnailLoader};
+
+/// Spotifast-verified directional repeat cadence (90 ms).
+const REPEAT_CADENCE: Duration = Duration::from_millis(90);
 
 #[derive(Debug, Default)]
 struct CliOpts {
@@ -84,6 +88,7 @@ fn main() {
     logger::log_line("INFO", "app", "RustTwitch starting (zero-ring webOS 3.5 build)");
 
     let mut cfg = AppConfig::load_from(&cfg_dir);
+    let mut cfg_dirty = false;
 
     if opts.self_test {
         run_self_test(&cfg);
@@ -109,7 +114,7 @@ fn main() {
     let win_w = LOGICAL_W as u32;
     let win_h = LOGICAL_H as u32;
 
-    let win = match WebOsWindow::open("RustTwitch", win_w, win_h, fullscreen) {
+    let mut win = match WebOsWindow::open("RustTwitch", win_w, win_h, fullscreen) {
         Ok(w) => w,
         Err(e) => {
             logger::log_line("ERROR", "window", &format!("WebOsWindow::open failed: {e}"));
@@ -143,6 +148,7 @@ fn main() {
     let mut dl = DrawList::default();
     let mut events = Vec::new();
     let mut last_tick = Instant::now();
+    let mut last_repeat_at = Instant::now() - REPEAT_CADENCE;
     let start_time = Instant::now();
     let mut visual_stage = 0u8;
     let mut running = true;
@@ -216,6 +222,14 @@ fn main() {
                     state.chat_connected = true;
                 }
                 AsyncMsg::ChatMessage(m) => {
+                    // Request all inline 7TV & Twitch emote textures
+                    for span in &m.spans {
+                        if let ChatSpan::Emote { url, .. } = span {
+                            if !gl.has_texture(url) {
+                                thumb_loader.request(url);
+                            }
+                        }
+                    }
                     state.push_chat(m);
                 }
                 AsyncMsg::SevenTvLoaded(cnt) => {
@@ -228,8 +242,8 @@ fn main() {
             }
         }
 
-        // 2. Upload up to 2 decoded thumbnails per frame (60 FPS smooth budget)
-        for _ in 0..2 {
+        // 2. Upload up to 4 decoded thumbnails/emotes per frame (60 FPS smooth budget)
+        for _ in 0..4 {
             match thumb_rx.try_recv() {
                 Ok((key, img)) => gl.upload_thumbnail(key, &img),
                 Err(_) => break,
@@ -259,23 +273,33 @@ fn main() {
                 );
                 visual_stage = 1;
             } else if visual_stage == 1
-                && ((state.has_desktop_video_frame && !state.chat_messages.is_empty() && elapsed >= 10.0)
-                    || elapsed >= 18.0)
+                && ((state.has_desktop_video_frame
+                    && state.chat_messages.len() >= 3
+                    && elapsed >= 12.0)
+                    || elapsed >= 20.0)
             {
-                // Capture Live Player with decoded H.264 video frame + live IRCv3 chat + OSD
+                // Capture Live Player with decoded H.264 video frame + live IRCv3 chat + 7TV emotes + OSD
                 state.osd_visible = true;
                 state.anim.osd_alpha = 1.0;
                 build_draw_list(&state, &cfg, &mut dl);
                 gl.render(&dl, win_w, win_h);
                 win.swap_buffers();
                 let rgba = gl.read_pixels_rgba(win_w, win_h);
-                let _ = write_uncompressed_png(&vdir.join("02_player_live_stream.png"), win_w, win_h, &rgba);
+                let _ = write_uncompressed_png(
+                    &vdir.join("02_player_live_stream.png"),
+                    win_w,
+                    win_h,
+                    &rgba,
+                );
                 running = false;
             }
         }
 
         // 4. OSD auto-hide timer
-        if state.screen == ActiveScreen::Player && state.osd_visible && opts.visual_test_dir.is_none() {
+        if state.screen == ActiveScreen::Player
+            && state.osd_visible
+            && opts.visual_test_dir.is_none()
+        {
             state.osd_timer_secs -= dt;
             if state.osd_timer_secs <= 0.0 {
                 state.osd_visible = false;
@@ -286,7 +310,10 @@ fn main() {
         let t_rail = state.target_rail_w();
         let t_scroll = state.target_scroll_y();
         let t_osd = state.target_osd_alpha();
-        state.anim.step(t_rail, t_scroll, t_osd, dt, cfg.animations_enabled);
+        let t_chat = if cfg.chat_visible { 336.0 } else { 0.0 };
+        state
+            .anim
+            .step(t_rail, t_scroll, t_osd, t_chat, dt, cfg.animations_enabled);
 
         // 6. Render frame
         build_draw_list(&state, &cfg, &mut dl);
@@ -294,7 +321,7 @@ fn main() {
         win.swap_buffers();
 
         // 7. Poll/wait SDL2 events
-        let wait_ms = if state.anim.is_settled(t_rail, t_scroll, t_osd)
+        let wait_ms = if state.anim.is_settled(t_rail, t_scroll, t_osd, t_chat)
             && state.screen != ActiveScreen::Player
             && opts.visual_test_dir.is_none()
         {
@@ -306,11 +333,22 @@ fn main() {
         for ev in events.drain(..) {
             match ev {
                 PlatformEvent::Quit => running = false,
-                PlatformEvent::Key(k) => {
+                PlatformEvent::Key { key, repeat } => {
+                    let is_dir = matches!(
+                        key,
+                        RemoteKey::Up | RemoteKey::Down | RemoteKey::Left | RemoteKey::Right
+                    );
+                    if repeat {
+                        if !is_dir || last_repeat_at.elapsed() < REPEAT_CADENCE {
+                            continue;
+                        }
+                        last_repeat_at = Instant::now();
+                    }
                     handle_remote_key(
-                        k,
+                        key,
                         &mut state,
                         &mut cfg,
+                        &mut cfg_dirty,
                         &cfg_dir,
                         &mut active_playback,
                         &mut gl,
@@ -319,31 +357,368 @@ fn main() {
                         msg_tx.clone(),
                     );
                 }
+                PlatformEvent::PointerMove { x, y } => {
+                    handle_pointer_move(x, y, &dl, &mut state);
+                }
                 PlatformEvent::PointerClick { x, y } => {
-                    if state.screen == ActiveScreen::Player {
-                        state.osd_visible = true;
-                        state.osd_timer_secs = 5.0;
-                    } else if x < state.anim.rail_w {
-                        let idx = ((y - 104.0) / 64.0) as isize;
-                        if (0..5).contains(&idx) {
-                            state.rail_idx = idx as usize;
-                            activate_rail_item(
-                                &mut state,
-                                &cfg,
-                                &thumb_loader,
-                                Arc::clone(&http),
-                                msg_tx.clone(),
-                            );
-                        }
-                    }
+                    handle_pointer_click(
+                        x,
+                        y,
+                        &dl,
+                        &mut state,
+                        &mut cfg,
+                        &mut cfg_dirty,
+                        &cfg_dir,
+                        &mut active_playback,
+                        &mut gl,
+                        &thumb_loader,
+                        Arc::clone(&http),
+                        msg_tx.clone(),
+                    );
+                }
+                PlatformEvent::Wheel { dy, .. } => {
+                    handle_wheel(dy, &mut state);
                 }
             }
         }
     }
 
+    if cfg_dirty {
+        let _ = cfg.save_to(&cfg_dir);
+    }
     drop(active_playback);
     drop(dev_server);
     logger::flush();
+}
+
+fn handle_pointer_move(x: f32, y: f32, dl: &DrawList, state: &mut UiState) {
+    if state.screen == ActiveScreen::Player {
+        state.osd_visible = true;
+        state.osd_timer_secs = 7.0;
+        if let Some(HitTarget::PlayerOsdButton(idx)) = dl.hit_test(x, y) {
+            state.osd_btn_idx = idx;
+        }
+        return;
+    }
+
+    if let Some(target) = dl.hit_test(x, y) {
+        match target {
+            HitTarget::RailItem(idx) => {
+                state.focus = FocusZone::Rail;
+                state.rail_idx = idx;
+            }
+            HitTarget::StreamCard(idx) | HitTarget::CategoryCard(idx) => {
+                state.focus = FocusZone::Content;
+                state.grid_idx = idx;
+            }
+            HitTarget::SearchKey(idx) => {
+                state.focus = FocusZone::Content;
+                state.search_focus_results = false;
+                state.search_kb_idx = idx;
+            }
+            HitTarget::SearchResult(idx) => {
+                state.focus = FocusZone::Content;
+                state.search_focus_results = true;
+                state.grid_idx = idx;
+            }
+            HitTarget::SettingsRow(idx) => {
+                state.focus = FocusZone::Content;
+                state.settings_idx = idx;
+            }
+            HitTarget::PlayerOsdButton(_) | HitTarget::PlayerChatToggle => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_pointer_click(
+    x: f32,
+    y: f32,
+    dl: &DrawList,
+    state: &mut UiState,
+    cfg: &mut AppConfig,
+    cfg_dirty: &mut bool,
+    cfg_dir: &std::path::Path,
+    active_playback: &mut Option<ActivePlayback>,
+    gl: &mut Gles2Renderer,
+    thumb_loader: &ThumbnailLoader,
+    http: Arc<dyn HttpClient>,
+    tx: mpsc::Sender<AsyncMsg>,
+) {
+    let hit = dl.hit_test(x, y);
+    if state.screen == ActiveScreen::Player {
+        match hit {
+            Some(HitTarget::PlayerChatToggle) => {
+                cfg.chat_visible = !cfg.chat_visible;
+                *cfg_dirty = true;
+            }
+            Some(HitTarget::PlayerOsdButton(idx)) => {
+                state.osd_visible = true;
+                state.osd_timer_secs = 7.0;
+                state.osd_btn_idx = idx;
+                activate_player_osd_button(
+                    idx,
+                    state,
+                    cfg,
+                    cfg_dirty,
+                    cfg_dir,
+                    active_playback,
+                    gl,
+                    http,
+                    tx,
+                );
+            }
+            _ => {
+                state.osd_visible = !state.osd_visible;
+                if state.osd_visible {
+                    state.osd_timer_secs = 7.0;
+                }
+            }
+        }
+        return;
+    }
+
+    if let Some(target) = hit {
+        match target {
+            HitTarget::RailItem(idx) => {
+                state.rail_idx = idx;
+                activate_rail_item(state, cfg, cfg_dirty, cfg_dir, thumb_loader, http, tx);
+            }
+            HitTarget::StreamCard(idx) => {
+                state.focus = FocusZone::Content;
+                state.grid_idx = idx;
+                let list = match state.screen {
+                    ActiveScreen::Home => &state.top_streams,
+                    ActiveScreen::CategoryStreams => &state.category_streams,
+                    _ => &state.following_streams,
+                };
+                if let Some(st) = list.get(idx).cloned() {
+                    open_stream(st, state, cfg, active_playback, gl, http, tx);
+                }
+            }
+            HitTarget::CategoryCard(idx) => {
+                state.focus = FocusZone::Content;
+                state.grid_idx = idx;
+                open_category_at(idx, state, http, tx);
+            }
+            HitTarget::SearchKey(idx) => {
+                state.focus = FocusZone::Content;
+                state.search_focus_results = false;
+                state.search_kb_idx = idx;
+                handle_search_key(RemoteKey::Ok, state, cfg, active_playback, gl, http, tx);
+            }
+            HitTarget::SearchResult(idx) => {
+                state.focus = FocusZone::Content;
+                state.search_focus_results = true;
+                state.grid_idx = idx;
+                if let Some(st) = state.search_results.get(idx).cloned() {
+                    open_stream(st, state, cfg, active_playback, gl, http, tx);
+                }
+            }
+            HitTarget::SettingsRow(idx) => {
+                state.focus = FocusZone::Content;
+                state.settings_idx = idx;
+                step_setting(idx, true, cfg, cfg_dirty);
+            }
+            HitTarget::PlayerOsdButton(_) | HitTarget::PlayerChatToggle => {}
+        }
+    }
+}
+
+fn handle_wheel(dy: i32, state: &mut UiState) {
+    if dy == 0 || state.screen == ActiveScreen::Player {
+        return;
+    }
+    let up = dy > 0;
+    match state.screen {
+        ActiveScreen::Home | ActiveScreen::CategoryStreams | ActiveScreen::Following => {
+            let len = match state.screen {
+                ActiveScreen::Home => state.top_streams.len(),
+                ActiveScreen::CategoryStreams => state.category_streams.len(),
+                _ => state.following_streams.len(),
+            };
+            if len == 0 {
+                return;
+            }
+            if up {
+                state.grid_idx = state.grid_idx.saturating_sub(4);
+            } else if state.grid_idx + 4 < len {
+                state.grid_idx += 4;
+            } else {
+                state.grid_idx = len - 1;
+            }
+        }
+        ActiveScreen::Browse => {
+            let len = state.categories.len();
+            if len == 0 {
+                return;
+            }
+            if up {
+                state.grid_idx = state.grid_idx.saturating_sub(5);
+            } else if state.grid_idx + 5 < len {
+                state.grid_idx += 5;
+            } else {
+                state.grid_idx = len - 1;
+            }
+        }
+        ActiveScreen::Settings => {
+            if up {
+                state.settings_idx = state.settings_idx.saturating_sub(1);
+            } else if state.settings_idx < 6 {
+                state.settings_idx += 1;
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn activate_player_osd_button(
+    idx: usize,
+    state: &mut UiState,
+    cfg: &mut AppConfig,
+    cfg_dirty: &mut bool,
+    cfg_dir: &std::path::Path,
+    active_playback: &mut Option<ActivePlayback>,
+    gl: &mut Gles2Renderer,
+    http: Arc<dyn HttpClient>,
+    tx: mpsc::Sender<AsyncMsg>,
+) {
+    match idx {
+        0 => {
+            state.player_paused = !state.player_paused;
+            if let Some(p) = active_playback.as_ref() {
+                p.set_paused(state.player_paused);
+            }
+        }
+        1 => {
+            cfg.chat_visible = !cfg.chat_visible;
+            *cfg_dirty = true;
+        }
+        2 => {
+            cycle_player_quality(state, cfg, active_playback, gl, http, tx);
+        }
+        3 => {
+            if let Some(st) = state.active_stream.clone() {
+                open_stream(st, state, cfg, active_playback, gl, http, tx);
+            }
+        }
+        4 => {
+            exit_player(state, cfg, cfg_dirty, cfg_dir, active_playback, gl);
+        }
+        _ => {}
+    }
+}
+
+fn cycle_player_quality(
+    state: &mut UiState,
+    cfg: &AppConfig,
+    active_playback: &mut Option<ActivePlayback>,
+    gl: &mut Gles2Renderer,
+    http: Arc<dyn HttpClient>,
+    tx: mpsc::Sender<AsyncMsg>,
+) {
+    if !state.player_qualities.is_empty() {
+        state.player_quality_idx = (state.player_quality_idx + 1) % state.player_qualities.len();
+        let q = state.player_qualities[state.player_quality_idx].clone();
+        state.player_quality_label = q;
+        if let Some(st) = state.active_stream.clone() {
+            open_stream(st, state, cfg, active_playback, gl, http, tx);
+        }
+    }
+}
+
+fn exit_player(
+    state: &mut UiState,
+    cfg: &AppConfig,
+    cfg_dirty: &mut bool,
+    cfg_dir: &std::path::Path,
+    active_playback: &mut Option<ActivePlayback>,
+    gl: &mut Gles2Renderer,
+) {
+    if *cfg_dirty {
+        let _ = cfg.save_to(cfg_dir);
+        *cfg_dirty = false;
+    }
+    *active_playback = None;
+    gl.clear_video_frame();
+    state.has_desktop_video_frame = false;
+    state.screen = state.prev_screen;
+    state.focus = FocusZone::Content;
+}
+
+fn step_setting(idx: usize, forward: bool, cfg: &mut AppConfig, cfg_dirty: &mut bool) {
+    match idx {
+        0 => {
+            cfg.language = cfg.language.toggle();
+            *cfg_dirty = true;
+        }
+        1 => {
+            cfg.chat_visible = !cfg.chat_visible;
+            *cfg_dirty = true;
+        }
+        2 => {
+            cfg.chat_opacity_pct = if forward {
+                match cfg.chat_opacity_pct {
+                    0..=59 => 70,
+                    60..=79 => 85,
+                    80..=92 => 95,
+                    _ => 50,
+                }
+            } else {
+                match cfg.chat_opacity_pct {
+                    93..=100 => 85,
+                    80..=92 => 70,
+                    60..=79 => 50,
+                    _ => 95,
+                }
+            };
+            *cfg_dirty = true;
+        }
+        3 => {
+            cfg.animations_enabled = !cfg.animations_enabled;
+            *cfg_dirty = true;
+        }
+        4 => {
+            cfg.preferred_quality = if forward {
+                match cfg.preferred_quality.as_str() {
+                    "auto" => "1080p60".into(),
+                    "1080p60" => "720p60".into(),
+                    "720p60" => "480p".into(),
+                    _ => "auto".into(),
+                }
+            } else {
+                match cfg.preferred_quality.as_str() {
+                    "auto" => "480p".into(),
+                    "480p" => "720p60".into(),
+                    "720p60" => "1080p60".into(),
+                    _ => "auto".into(),
+                }
+            };
+            *cfg_dirty = true;
+        }
+        _ => {}
+    }
+}
+
+fn open_category_at(
+    idx: usize,
+    state: &mut UiState,
+    http: Arc<dyn HttpClient>,
+    tx: mpsc::Sender<AsyncMsg>,
+) {
+    if let Some(cat) = state.categories.get(idx).cloned() {
+        state.screen = ActiveScreen::CategoryStreams;
+        state.active_category = cat.display_name.clone();
+        state.category_streams.clear();
+        state.grid_idx = 0;
+        let gname = cat.name;
+        thread::spawn(move || {
+            let res =
+                twitch::fetch_category_streams(http.as_ref(), &gname, 20).map_err(|e| e.to_string());
+            let _ = tx.send(AsyncMsg::CategoryStreams(gname, res));
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -351,6 +726,7 @@ fn handle_remote_key(
     key: RemoteKey,
     state: &mut UiState,
     cfg: &mut AppConfig,
+    cfg_dirty: &mut bool,
     cfg_dir: &std::path::Path,
     active_playback: &mut Option<ActivePlayback>,
     gl: &mut Gles2Renderer,
@@ -359,71 +735,110 @@ fn handle_remote_key(
     tx: mpsc::Sender<AsyncMsg>,
 ) {
     if state.screen == ActiveScreen::Player {
-        state.osd_visible = true;
-        state.osd_timer_secs = 5.0;
+        // Spotifast-grade Player controls:
+        // - Direct color/media hotkeys work whether OSD is visible or hidden.
+        // - First D-pad/OK press when OSD is hidden ONLY wakes OSD (never accidentally fires button 0).
+        // - Contextual Back peels one layer: hides OSD first, second Back exits Player.
+        if !state.osd_visible {
+            match key {
+                RemoteKey::Blue => {
+                    cfg.chat_visible = !cfg.chat_visible;
+                    *cfg_dirty = true;
+                }
+                RemoteKey::PlayPause => {
+                    state.player_paused = !state.player_paused;
+                    if let Some(p) = active_playback.as_ref() {
+                        p.set_paused(state.player_paused);
+                    }
+                    state.osd_visible = true;
+                    state.osd_timer_secs = 4.0;
+                }
+                RemoteKey::Red => {
+                    cycle_player_quality(state, cfg, active_playback, gl, http, tx);
+                    state.osd_visible = true;
+                    state.osd_timer_secs = 5.0;
+                }
+                RemoteKey::Green => {
+                    if let Some(st) = state.active_stream.clone() {
+                        open_stream(st, state, cfg, active_playback, gl, http, tx);
+                    }
+                }
+                RemoteKey::Back | RemoteKey::Exit => {
+                    exit_player(state, cfg, cfg_dirty, cfg_dir, active_playback, gl);
+                }
+                RemoteKey::Ok
+                | RemoteKey::Up
+                | RemoteKey::Down
+                | RemoteKey::Left
+                | RemoteKey::Right
+                | RemoteKey::Info => {
+                    state.osd_visible = true;
+                    state.osd_timer_secs = 7.0;
+                }
+                RemoteKey::Yellow => {}
+            }
+            return;
+        }
+
+        // OSD is currently visible
         match key {
             RemoteKey::Back => {
-                *active_playback = None;
-                gl.clear_video_frame();
-                state.has_desktop_video_frame = false;
-                state.screen = state.prev_screen;
-                state.focus = FocusZone::Content;
+                state.osd_visible = false;
+            }
+            RemoteKey::Exit => {
+                exit_player(state, cfg, cfg_dirty, cfg_dir, active_playback, gl);
+            }
+            RemoteKey::Up | RemoteKey::Down => {
+                state.osd_visible = false;
             }
             RemoteKey::Blue => {
                 cfg.chat_visible = !cfg.chat_visible;
-                let _ = cfg.save_to(cfg_dir);
+                *cfg_dirty = true;
+                state.osd_timer_secs = 7.0;
+            }
+            RemoteKey::Red => {
+                cycle_player_quality(state, cfg, active_playback, gl, http, tx);
+                state.osd_timer_secs = 7.0;
+            }
+            RemoteKey::Green => {
+                if let Some(st) = state.active_stream.clone() {
+                    open_stream(st, state, cfg, active_playback, gl, http, tx);
+                }
             }
             RemoteKey::PlayPause => {
                 state.player_paused = !state.player_paused;
                 if let Some(p) = active_playback.as_ref() {
                     p.set_paused(state.player_paused);
                 }
+                state.osd_timer_secs = 7.0;
             }
             RemoteKey::Left => {
                 state.osd_btn_idx = state.osd_btn_idx.saturating_sub(1);
+                state.osd_timer_secs = 7.0;
             }
             RemoteKey::Right => {
                 if state.osd_btn_idx < 4 {
                     state.osd_btn_idx += 1;
                 }
+                state.osd_timer_secs = 7.0;
             }
-            RemoteKey::Ok => match state.osd_btn_idx {
-                0 => {
-                    state.player_paused = !state.player_paused;
-                    if let Some(p) = active_playback.as_ref() {
-                        p.set_paused(state.player_paused);
-                    }
-                }
-                1 => {
-                    cfg.chat_visible = !cfg.chat_visible;
-                    let _ = cfg.save_to(cfg_dir);
-                }
-                2 => {
-                    if !state.player_qualities.is_empty() {
-                        state.player_quality_idx =
-                            (state.player_quality_idx + 1) % state.player_qualities.len();
-                        let q = state.player_qualities[state.player_quality_idx].clone();
-                        state.player_quality_label = q.clone();
-                        if let Some(st) = state.active_stream.clone() {
-                            open_stream(st, state, cfg, active_playback, gl, http, tx);
-                        }
-                    }
-                }
-                3 => {
-                    if let Some(st) = state.active_stream.clone() {
-                        open_stream(st, state, cfg, active_playback, gl, http, tx);
-                    }
-                }
-                4 => {
-                    *active_playback = None;
-                    gl.clear_video_frame();
-                    state.has_desktop_video_frame = false;
-                    state.screen = state.prev_screen;
-                    state.focus = FocusZone::Content;
-                }
-                _ => {}
-            },
-            _ => {}
+            RemoteKey::Ok => {
+                state.osd_timer_secs = 7.0;
+                activate_player_osd_button(
+                    state.osd_btn_idx,
+                    state,
+                    cfg,
+                    cfg_dirty,
+                    cfg_dir,
+                    active_playback,
+                    gl,
+                    http,
+                    tx,
+                );
+            }
+            RemoteKey::Info | RemoteKey::Yellow => {
+                state.osd_timer_secs = 7.0;
+            }
         }
         return;
     }
@@ -437,8 +852,16 @@ fn handle_remote_key(
                 }
             }
             RemoteKey::Right => state.focus = FocusZone::Content,
+            RemoteKey::Back => {
+                if state.screen != ActiveScreen::Home {
+                    state.rail_idx = 0;
+                    activate_rail_item(state, cfg, cfg_dirty, cfg_dir, thumb_loader, http, tx);
+                } else {
+                    state.focus = FocusZone::Content;
+                }
+            }
             RemoteKey::Ok => {
-                activate_rail_item(state, cfg, thumb_loader, http, tx);
+                activate_rail_item(state, cfg, cfg_dirty, cfg_dir, thumb_loader, http, tx);
             }
             _ => {}
         }
@@ -462,7 +885,7 @@ fn handle_remote_key(
                     }
                 }
                 RemoteKey::Right => {
-                    if state.grid_idx + 1 < len {
+                    if state.grid_idx % 4 < 3 && state.grid_idx + 1 < len {
                         state.grid_idx += 1;
                     }
                 }
@@ -474,6 +897,8 @@ fn handle_remote_key(
                 RemoteKey::Down => {
                     if state.grid_idx + 4 < len {
                         state.grid_idx += 4;
+                    } else if len > 0 && (state.grid_idx / 4) < ((len - 1) / 4) {
+                        state.grid_idx = len - 1;
                     }
                 }
                 RemoteKey::Back => {
@@ -503,7 +928,7 @@ fn handle_remote_key(
                     }
                 }
                 RemoteKey::Right => {
-                    if state.grid_idx + 1 < len {
+                    if state.grid_idx % 5 < 4 && state.grid_idx + 1 < len {
                         state.grid_idx += 1;
                     }
                 }
@@ -515,59 +940,41 @@ fn handle_remote_key(
                 RemoteKey::Down => {
                     if state.grid_idx + 5 < len {
                         state.grid_idx += 5;
+                    } else if len > 0 && (state.grid_idx / 5) < ((len - 1) / 5) {
+                        state.grid_idx = len - 1;
                     }
                 }
                 RemoteKey::Back => state.focus = FocusZone::Rail,
-                RemoteKey::Ok => {
-                    if let Some(cat) = state.categories.get(state.grid_idx).cloned() {
-                        state.screen = ActiveScreen::CategoryStreams;
-                        state.active_category = cat.display_name.clone();
-                        state.category_streams.clear();
-                        state.grid_idx = 0;
-                        let gname = cat.name;
-                        thread::spawn(move || {
-                            let res = twitch::fetch_category_streams(http.as_ref(), &gname, 20)
-                                .map_err(|e| e.to_string());
-                            let _ = tx.send(AsyncMsg::CategoryStreams(gname, res));
-                        });
-                    }
-                }
+                RemoteKey::Ok => open_category_at(state.grid_idx, state, http, tx),
                 _ => {}
             }
         }
         ActiveScreen::Search => handle_search_key(key, state, cfg, active_playback, gl, http, tx),
         ActiveScreen::Settings => match key {
-            RemoteKey::Left | RemoteKey::Back => state.focus = FocusZone::Rail,
-            RemoteKey::Up => state.settings_idx = state.settings_idx.saturating_sub(1),
-            RemoteKey::Down => {
-                if state.settings_idx < 6 {
-                    state.settings_idx += 1;
+            RemoteKey::Back => {
+                if *cfg_dirty {
+                    let _ = cfg.save_to(cfg_dir);
+                    *cfg_dirty = false;
+                }
+                state.focus = FocusZone::Rail;
+            }
+            RemoteKey::Left => {
+                if state.settings_idx <= 4 {
+                    step_setting(state.settings_idx, false, cfg, cfg_dirty);
+                } else {
+                    if *cfg_dirty {
+                        let _ = cfg.save_to(cfg_dir);
+                        *cfg_dirty = false;
+                    }
+                    state.focus = FocusZone::Rail;
                 }
             }
-            RemoteKey::Ok => {
-                match state.settings_idx {
-                    0 => cfg.language = cfg.language.toggle(),
-                    1 => cfg.chat_visible = !cfg.chat_visible,
-                    2 => {
-                        cfg.chat_opacity_pct = match cfg.chat_opacity_pct {
-                            0..=59 => 70,
-                            60..=79 => 85,
-                            80..=92 => 95,
-                            _ => 50,
-                        };
-                    }
-                    3 => cfg.animations_enabled = !cfg.animations_enabled,
-                    4 => {
-                        cfg.preferred_quality = match cfg.preferred_quality.as_str() {
-                            "auto" => "1080p60".into(),
-                            "1080p60" => "720p60".into(),
-                            "720p60" => "480p".into(),
-                            _ => "auto".into(),
-                        };
-                    }
-                    _ => {}
-                }
-                let _ = cfg.save_to(cfg_dir);
+            RemoteKey::Right | RemoteKey::Ok => {
+                step_setting(state.settings_idx, true, cfg, cfg_dirty);
+            }
+            RemoteKey::Up => state.settings_idx = state.settings_idx.saturating_sub(1),
+            RemoteKey::Down if state.settings_idx < 6 => {
+                state.settings_idx += 1;
             }
             _ => {}
         },
@@ -664,10 +1071,16 @@ fn handle_search_key(
 fn activate_rail_item(
     state: &mut UiState,
     cfg: &AppConfig,
+    cfg_dirty: &mut bool,
+    cfg_dir: &std::path::Path,
     thumb_loader: &ThumbnailLoader,
     http: Arc<dyn HttpClient>,
     tx: mpsc::Sender<AsyncMsg>,
 ) {
+    if *cfg_dirty {
+        let _ = cfg.save_to(cfg_dir);
+        *cfg_dirty = false;
+    }
     thumb_loader.clear_pending();
     state.grid_idx = 0;
     state.focus = FocusZone::Content;
@@ -765,9 +1178,15 @@ fn run_self_test(cfg: &AppConfig) {
     ] {
         state.screen = scr;
         build_draw_list(&state, cfg, &mut dl);
-        assert!(!dl.cmds.is_empty(), "screen {:?} produced empty draw list", scr);
+        assert!(
+            !dl.cmds.is_empty(),
+            "screen {:?} produced empty draw list",
+            scr
+        );
     }
-    println!("RustTwitch --self-test PASSED (5 screens, zero-ring core, Starfish FFI schema verified)");
+    println!(
+        "RustTwitch --self-test PASSED (5 screens, zero-ring core, Starfish FFI schema verified)"
+    );
 }
 
 fn run_render_screens(out_dir: &std::path::Path, cfg: &AppConfig) {
@@ -826,7 +1245,8 @@ fn sample_ui_state() -> UiState {
         author: "ModeratorTV".into(),
         color_rgb: [0, 210, 120],
         text: "Добро пожаловать на стрим! Качество 1080p60 работает отлично".into(),
-        badges: vec![ChatBadge::Moderator],
+        spans: Vec::new(),
+        badges: vec![ChatBadge::Moderator, ChatBadge::Subscriber],
         is_action: false,
         is_system: false,
     });
@@ -835,7 +1255,8 @@ fn sample_ui_state() -> UiState {
         author: "Viewer7TV".into(),
         color_rgb: [191, 148, 255],
         text: "Привет чат! RustTwitch на webOS 3.5 летает в 60 FPS".into(),
-        badges: vec![ChatBadge::Subscriber],
+        spans: Vec::new(),
+        badges: vec![ChatBadge::Vip, ChatBadge::Premium],
         is_action: false,
         is_system: false,
     });
