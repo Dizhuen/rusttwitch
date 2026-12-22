@@ -9,7 +9,9 @@
 
 use twitch_core::i18n::{Lang, TextKey, tr as t};
 use twitch_render::icon_atlas::IconKind;
-use twitch_render::{Color, DrawList, LOGICAL_HEIGHT, LOGICAL_WIDTH, ProfilerSummary, Rect};
+use twitch_render::{
+    Color, DrawList, LOGICAL_HEIGHT, LOGICAL_WIDTH, ProfilerSummary, Rect, TextureRef,
+};
 
 // Twitch TV dark theme palette
 pub const COL_BG: Color = Color::rgb(14, 14, 16); // #0E0E10
@@ -169,6 +171,9 @@ pub struct AppUiState {
     pub player_chat_visible: bool,
     pub seventv_enabled: bool,
     pub chat_lines: Vec<PreviewChatLine>,
+    pub video_tex_id: Option<u32>,
+    pub live_video_frames: u64,
+    pub live_audio_frames: u64,
     pub diagnostics: RuntimeDiagnostics,
 }
 
@@ -275,6 +280,9 @@ impl AppUiState {
             player_chat_visible: true,
             seventv_enabled: true,
             chat_lines,
+            video_tex_id: None,
+            live_video_frames: 0,
+            live_audio_frames: 0,
             diagnostics,
         }
     }
@@ -303,6 +311,25 @@ impl AppUiState {
             Lang::Ru => "Поиск HLS-потока...".into(),
             Lang::En => "Resolving HLS...".into(),
         };
+    }
+
+    pub fn push_chat_message(
+        &mut self,
+        author: String,
+        author_color: Color,
+        text: String,
+        has_7tv_badge: bool,
+    ) {
+        self.chat_lines.push(PreviewChatLine {
+            author,
+            author_color,
+            text,
+            has_7tv_badge,
+        });
+        if self.chat_lines.len() > 64 {
+            let drain = self.chat_lines.len() - 64;
+            self.chat_lines.drain(0..drain);
+        }
     }
 
     pub fn set_directory_offline(&mut self) {
@@ -932,6 +959,17 @@ fn build_player_punch_through_frame(state: &AppUiState, dl: &mut DrawList) {
         LOGICAL_WIDTH
     };
 
+    // On desktop GLES2 preview, draw the decoded live H.264 RGBA texture;
+    // on LG webOS 3.5 Starfish hardware, `video_tex_id` stays `None` for true alpha=0 punch-through.
+    if let Some(tex_id) = state.video_tex_id {
+        dl.draw_texture(
+            TextureRef::External(tex_id),
+            Rect::new(0.0, 0.0, video_w, LOGICAL_HEIGHT),
+            [0.0, 0.0, 1.0, 1.0],
+            Color::WHITE,
+        );
+    }
+
     if state.player_hud_visible {
         // Top OSD bar (height 78 px)
         dl.fill_rect(Rect::new(0.0, 0.0, video_w, 78.0), COL_HUD_BG);
@@ -1013,7 +1051,8 @@ fn build_player_punch_through_frame(state: &AppUiState, dl: &mut DrawList) {
             LOGICAL_HEIGHT - 120.0,
         ));
         let mut y = 76.0;
-        for line in &state.chat_lines {
+        let start = state.chat_lines.len().saturating_sub(11);
+        for line in &state.chat_lines[start..] {
             let mut x = cx + 16.0;
             if line.has_7tv_badge && state.seventv_enabled {
                 dl.rounded_rect(Rect::new(x, y + 2.0, 34.0, 18.0), 4.0, COL_PURPLE);

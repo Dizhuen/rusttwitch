@@ -1,6 +1,8 @@
 mod devmode;
+mod player_worker;
 
 use anyhow::Result;
+use player_worker::{PlayerCmd, PlayerEvent, spawn_player_worker};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use twitch_core::{CoopCancel, persistent_dir};
@@ -11,7 +13,7 @@ use twitch_render::{
     LOGICAL_WIDTH, SoftwareRenderer, vram_pools_within_budget,
 };
 use twitch_types::{GqlStreamCard, SevenTvConfigV1};
-use twitch_ui::{AppUiState, RuntimeDiagnostics, UiAction, UiOutcome, build_frame};
+use twitch_ui::{AppUiState, NavTab, RuntimeDiagnostics, UiAction, UiOutcome, build_frame};
 use twitch_webos::{Gles2Renderer, PlatformEvent, RemoteKey, WebOsWindow, is_webos_runtime};
 
 fn app_version() -> &'static str {
@@ -180,6 +182,7 @@ fn main() -> Result<()> {
 
     let args: Vec<String> = std::env::args().collect();
     let mut self_test = false;
+    let mut initial_stream_url: Option<String> = None;
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -195,6 +198,7 @@ Options:
   --self-test               Run startup invariants and UI tessellation self-test
   --render-preview <PATH>   Render 1280x720 software preview PNG and exit
   --probe-live              Query live Twitch GQL directory & Usher HLS master
+  --stream-url <URL>        Open player directly on a live HLS master/media URL
   -h, --help                Show this help message",
                     app_version()
                 );
@@ -230,6 +234,13 @@ Options:
             }
             "--self-test" => {
                 self_test = true;
+            }
+            "--stream-url" => {
+                let Some(url) = args.get(i + 1) else {
+                    anyhow::bail!("--stream-url requires an HLS URL");
+                };
+                initial_stream_url = Some(url.clone());
+                i += 1;
             }
             unknown => {
                 anyhow::bail!("Unknown CLI argument: {unknown} (run with --help for usage)");
@@ -341,6 +352,7 @@ Options:
     twitch_core::logger::flush();
 
     let (net_tx, net_rx) = spawn_net_worker();
+    let (player_tx, player_rx) = spawn_player_worker(is_webos);
     let _ = net_tx.send(NetCmd::FetchTopStreams);
 
     let mut ui = AppUiState::new(RuntimeDiagnostics {
@@ -354,6 +366,17 @@ Options:
     let mut draw_list = DrawList::new(Color::TRANSPARENT);
     let mut pacer = FramePacer::default();
     let mut profiler = FramePhaseProfiler::new();
+
+    let mut video_tex_size: (i32, i32) = (0, 0);
+    if let Some(stream_url) = initial_stream_url {
+        ui.open_channel("live_stream");
+        let _ = player_tx.send(PlayerCmd::Play {
+            channel: "live_stream".into(),
+            playlist_uri: stream_url,
+            width: 1280,
+            height: 720,
+        });
+    }
 
     let mut running = true;
     let mut needs_redraw = true;
@@ -384,11 +407,73 @@ Options:
                         "Stream '{channel}' ready ({variant_count} variants): {playlist_uri}"
                     );
                     ui.player_stream_status = quality_label;
+                    let _ = player_tx.send(PlayerCmd::Play {
+                        channel,
+                        playlist_uri,
+                        width: 1280,
+                        height: 720,
+                    });
                     needs_redraw = true;
                 }
                 NetEvent::StreamError { channel, message } => {
                     twitch_core::rtw_warn!("player", "Stream '{channel}' error: {message}");
                     ui.player_stream_status = format!("Error: {message}");
+                    needs_redraw = true;
+                }
+            }
+        }
+
+        while let Ok(pev) = player_rx.try_recv() {
+            match pev {
+                PlayerEvent::Telemetry {
+                    video_frames,
+                    audio_frames,
+                    bytes_fed,
+                    segments_loaded,
+                } => {
+                    ui.live_video_frames = video_frames;
+                    ui.live_audio_frames = audio_frames;
+                    ui.player_stream_status = format!(
+                        "LIVE H.264 • {} кадр. • {} сегм. • {} KiB",
+                        video_frames,
+                        segments_loaded,
+                        bytes_fed / 1024
+                    );
+                    needs_redraw = true;
+                }
+                PlayerEvent::VideoFrame {
+                    width,
+                    height,
+                    rgba,
+                } => {
+                    if let Some(ref gl) = renderer {
+                        if let Some(tex_id) = ui.video_tex_id
+                            && video_tex_size == (width, height)
+                        {
+                            gl.update_rgba_subtexture(tex_id, 0, 0, width, height, &rgba);
+                        } else {
+                            if let Some(old_id) = ui.video_tex_id.take() {
+                                gl.delete_texture(old_id);
+                            }
+                            let tex_id = gl.create_rgba_texture(width, height, &rgba);
+                            ui.video_tex_id = Some(tex_id);
+                            video_tex_size = (width, height);
+                        }
+                        needs_redraw = true;
+                    }
+                }
+                PlayerEvent::ChatMessage(msg) => {
+                    let [r, g, b] = msg.color_rgb;
+                    ui.push_chat_message(
+                        msg.author,
+                        Color::rgb(r, g, b),
+                        msg.text,
+                        msg.is_mod || msg.is_sub || msg.is_broadcaster,
+                    );
+                    needs_redraw = true;
+                }
+                PlayerEvent::StreamNotice(notice) => {
+                    ui.player_stream_status = notice;
                     needs_redraw = true;
                 }
             }
@@ -479,8 +564,19 @@ Options:
                 }
                 PlatformEvent::Key(k) | PlatformEvent::KeyRepeat(k) => {
                     if let Some(action) = map_remote_key(k) {
+                        let was_player = ui.active_tab == NavTab::Player;
                         match ui.handle_action(action) {
-                            UiOutcome::Redraw => needs_redraw = true,
+                            UiOutcome::Redraw => {
+                                if was_player && ui.active_tab != NavTab::Player {
+                                    let _ = player_tx.send(PlayerCmd::Stop);
+                                    if let (Some(gl), Some(tex_id)) =
+                                        (renderer.as_ref(), ui.video_tex_id.take())
+                                    {
+                                        gl.delete_texture(tex_id);
+                                    }
+                                }
+                                needs_redraw = true;
+                            }
                             UiOutcome::OpenChannel(ch) => {
                                 let _ = net_tx.send(NetCmd::ResolveChannel(ch));
                                 needs_redraw = true;
@@ -528,6 +624,10 @@ Options:
         }
     }
 
+    let _ = player_tx.send(PlayerCmd::Shutdown);
+    if let (Some(gl), Some(tex_id)) = (renderer.as_ref(), ui.video_tex_id.take()) {
+        gl.delete_texture(tex_id);
+    }
     let _ = net_tx.send(NetCmd::Shutdown);
     cancel.trigger();
     twitch_core::rtw_info!("app", "RustTwitch exited cleanly");

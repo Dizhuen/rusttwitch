@@ -1,3 +1,5 @@
+pub mod irc;
+pub use irc::{IrcChatMessage, IrcEvent, anon_handshake_lines, parse_irc_line};
 pub mod event_api;
 pub mod flags;
 pub mod mod_slider;

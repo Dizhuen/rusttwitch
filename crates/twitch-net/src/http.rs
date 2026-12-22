@@ -213,6 +213,78 @@ impl HttpsClient {
         self.request_with_redirects("GET", url, headers, None, 3)
     }
 
+    /// Fetches `https://` URLs via TLS, or loopback-only `http://127.0.0.1` / `http://localhost`
+    /// URLs for local HLS stream testing. External plaintext `http://` is rejected.
+    pub fn get_any(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, HttpError> {
+        if url.starts_with("https://") {
+            return self.get(url, headers);
+        }
+        let Some(rest) = url.strip_prefix("http://") else {
+            return Err(HttpError::InvalidUrl(format!("unsupported scheme: {url}")));
+        };
+        if contains_ctl_or_whitespace(url) {
+            return Err(HttpError::InvalidUrl(
+                "URL contains control characters or whitespace".into(),
+            ));
+        }
+        for (k, v) in headers {
+            validate_header_token(k, v)?;
+        }
+        let rest_no_frag = rest.split('#').next().unwrap_or(rest);
+        let (authority, path_and_query) = match rest_no_frag.find(['/', '?']) {
+            Some(idx) => {
+                let auth = &rest_no_frag[..idx];
+                let tail = &rest_no_frag[idx..];
+                if tail.starts_with('?') {
+                    (auth, format!("/{tail}"))
+                } else {
+                    (auth, tail.to_owned())
+                }
+            }
+            None => (rest_no_frag, "/".to_owned()),
+        };
+        let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+            (h.to_owned(), parse_port(p)?)
+        } else {
+            (authority.to_owned(), 80)
+        };
+        if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]") {
+            return Err(HttpError::InvalidUrl(format!(
+                "plaintext http:// is restricted to loopback hosts, got: {host}"
+            )));
+        }
+        let addr_str = format!("{host}:{port}");
+        let addr = addr_str
+            .to_socket_addrs()
+            .map_err(|source| HttpError::Connect {
+                host: host.clone(),
+                source,
+            })?
+            .next()
+            .ok_or_else(|| HttpError::InvalidUrl(format!("no address for {host}")))?;
+        let mut tcp = TcpStream::connect_timeout(&addr, self.timeout).map_err(|source| {
+            HttpError::Connect {
+                host: host.clone(),
+                source,
+            }
+        })?;
+        tcp.set_read_timeout(Some(self.timeout))?;
+        tcp.set_write_timeout(Some(self.timeout))?;
+        let mut req = format!(
+            "GET {path_and_query} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: {DEFAULT_USER_AGENT}\r\nAccept: */*\r\nConnection: close\r\n"
+        );
+        for (k, v) in headers {
+            req.push_str(k);
+            req.push_str(": ");
+            req.push_str(v);
+            req.push_str("\r\n");
+        }
+        req.push_str("\r\n");
+        tcp.write_all(req.as_bytes())?;
+        tcp.flush()?;
+        read_http_response(tcp)
+    }
+
     pub fn post_json(
         &self,
         url: &str,

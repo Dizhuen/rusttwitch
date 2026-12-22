@@ -2,6 +2,10 @@
 pub mod gles2_renderer;
 #[cfg(unix)]
 pub use gles2_renderer::{GetProcAddrFn, Gles2Renderer, GpuRenderStats};
+#[cfg(unix)]
+pub mod starfish;
+#[cfg(unix)]
+pub use starfish::{PlaybackState, StarfishBackend, StarfishPlayer, StarfishTelemetry};
 
 use serde_json::json;
 use std::ffi::{CStr, CString, c_void};

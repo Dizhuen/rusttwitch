@@ -1,3 +1,8 @@
+pub mod demux;
+pub use demux::{
+    EsSample, EsTrack, HlsSegment, MediaPlaylist, TsDemuxer, parse_media_m3u8, resolve_hls_uri,
+};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HlsVariant {
     pub bandwidth: u64,
