@@ -1,0 +1,9 @@
+[package]
+name = "rusttwitch-player"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Twitch Usher HLS parser, hardened MPEG-TS H.264/AAC demuxer, and desktop preview decoder"
+
+[dependencies]
+rusttwitch-core = { path = "../rusttwitch-core" }

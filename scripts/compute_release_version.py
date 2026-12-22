@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compute next SemVer release version and Markdown changelog for rusttwitch CI."""
+"""Compute next SemVer release version and Markdown changelog for RustTube CI."""
 
 import hashlib
 import json
@@ -19,7 +19,7 @@ def parse_semver(s: str):
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 
-def fmt_semver(v) -> str:
+def fmt_semver(v):
     return f"{v[0]}.{v[1]}.{v[2]}"
 
 
@@ -69,10 +69,10 @@ def compute_next_version(
     existing_tags: list,
     ref_name: str = "",
     forced_bump: str = "auto",
-    commit_subjects: list | None = None,
+    commit_subjects: list = None,
 ):
     commit_subjects = commit_subjects or []
-    # Explicit tag push (e.g. refs/tags/v0.2.0)
+    # Explicit tag push (e.g. refs/tags/v0.9.0)
     if ref_name.startswith("v"):
         tv = parse_semver(ref_name)
         if tv is not None:
@@ -83,7 +83,7 @@ def compute_next_version(
                     break
             return fmt_semver(tv), prev_tag
 
-    app_v = parse_semver(appinfo_version) or (0, 1, 0)
+    app_v = parse_semver(appinfo_version) or (0, 8, 0)
     latest_v, latest_tag = existing_tags[-1] if existing_tags else (None, None)
 
     if latest_v is None:
@@ -91,7 +91,7 @@ def compute_next_version(
     if app_v > latest_v:
         return fmt_semver(app_v), latest_tag
 
-    # Latest tag >= appinfo version -> always increment so every build gets a new release
+    # Latest tag >= appinfo version -> increment cleanly so previous releases are never overwritten
     kind = detect_bump_from_commits(commit_subjects, forced_bump)
     next_v = bump_semver(latest_v, kind)
     return fmt_semver(next_v), latest_tag
@@ -107,7 +107,7 @@ def build_changelog(version: str, prev_tag, repo: str, dist_dir: str = "") -> st
     raw_log = git_output("log", *log_range.split(), "--pretty=format:%s (%h)")
     lines = [ln.strip() for ln in raw_log.splitlines() if ln.strip()]
 
-    out = [f"## RustTwitch {tag} (LG webOS 3.5)", ""]
+    out = [f"## RustTube {tag} (LG webOS 3.5)", ""]
     if lines:
         out.append("### Изменения")
         for ln in lines:
@@ -131,13 +131,13 @@ def build_changelog(version: str, prev_tag, repo: str, dist_dir: str = "") -> st
 
 
 def run_self_tests():
-    tags = [((0, 1, 0), "v0.1.0")]
-    assert compute_next_version("0.1.0", [], "", "auto", ["feat: init"]) == ("0.1.0", None)
-    assert compute_next_version("0.1.0", tags, "", "auto", ["fix: crash"]) == ("0.1.1", "v0.1.0")
-    assert compute_next_version("0.1.0", tags, "", "auto", ["feat: logger"]) == ("0.2.0", "v0.1.0")
-    assert compute_next_version("0.1.0", tags, "", "major", ["fix: x"]) == ("1.0.0", "v0.1.0")
-    assert compute_next_version("0.3.0", tags, "", "auto", ["fix: x"]) == ("0.3.0", "v0.1.0")
-    assert compute_next_version("0.1.0", tags, "v0.1.5", "auto", ["fix: x"]) == ("0.1.5", "v0.1.0")
+    tags = [((0, 8, 0), "v0.8.0")]
+    assert compute_next_version("0.8.0", tags, "", "auto", ["Fix 403 retry"]) == ("0.8.1", "v0.8.0")
+    assert compute_next_version("0.8.0", tags, "", "auto", ["Add Lounge Cast"]) == ("0.9.0", "v0.8.0")
+    assert compute_next_version("0.8.0", tags, "", "auto", ["feat: new panel"]) == ("0.9.0", "v0.8.0")
+    assert compute_next_version("0.8.0", tags, "", "major", ["Fix"]) == ("1.0.0", "v0.8.0")
+    assert compute_next_version("0.9.5", tags, "", "auto", ["Fix"]) == ("0.9.5", "v0.8.0")
+    assert compute_next_version("0.8.0", tags, "v0.8.2", "auto", ["Fix"]) == ("0.8.2", "v0.8.0")
     print("compute_release_version self-tests: PASSED")
 
 
@@ -167,7 +167,7 @@ def main():
         print(version)
     elif mode == "changelog":
         dist_dir = sys.argv[2] if len(sys.argv) > 2 else "dist"
-        repo = os.environ.get("GITHUB_REPOSITORY", "Dizhuen/rusttwitch")
+        repo = os.environ.get("GITHUB_REPOSITORY", "Dizhuen/RustTube")
         print(build_changelog(version, base_tag, repo, dist_dir))
     else:
         sys.exit(f"Unknown mode: {mode}")

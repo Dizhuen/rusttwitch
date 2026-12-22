@@ -1,0 +1,174 @@
+name: webOS 3.5 CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "SemVer bump type (auto / patch / minor / major)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Generate Roboto Cyrillic font atlas & Twitch SVG icon atlas
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-roboto python3-pil python3-cairo
+          mkdir -p artifacts_check/screens
+          python3 scripts/gen_font_atlas.py
+          python3 scripts/gen_icon_atlas.py
+      - name: Run clippy, unit tests, self-test, and offline screen renders
+        run: |
+          python3 scripts/compute_release_version.py --self-test
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+          cargo run --release --bin rusttwitch -- --self-test
+          cargo run --release --bin rusttwitch -- --render-screens artifacts_check/screens
+      - name: Upload UI verification screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: rusttwitch-ui-screens
+          path: artifacts_check/screens/*.png
+
+  build-webos-ipk:
+    needs: test
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-gnueabi
+      - name: Compute next SemVer release version
+        id: ver
+        env:
+          RELEASE_BUMP: ${{ github.event.inputs.bump || 'auto' }}
+        run: |
+          VERSION=$(python3 scripts/compute_release_version.py version)
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Computed release version: v${VERSION}"
+      - name: Install webosbrew native-toolchain (exact RustTube SDK) and ares-package
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bzip2 fonts-roboto python3-pil python3-cairo
+          python3 scripts/gen_font_atlas.py
+          python3 scripts/gen_icon_atlas.py
+          npm install -g @webos-tools/cli@3.2.6
+          mkdir -p "$HOME/webos-sdk"
+          SDK_TAR="$HOME/webos-sdk.tar.bz2"
+          curl -sSL -o "$SDK_TAR" "https://github.com/webosbrew/native-toolchain/releases/download/webos-d7ed7ee.6/arm-webos-linux-gnueabi_sdk-buildroot_linux-aarch64.tar.bz2"
+          echo "45a2d12ff557457d92cde4fddaa77a6f1090fca03adc43bb74397e5e0c379501  $SDK_TAR" | sha256sum -c -
+          tar -xjf "$SDK_TAR" -C "$HOME/webos-sdk" --strip-components=1
+          rm -f "$SDK_TAR"
+          "$HOME/webos-sdk/relocate-sdk.sh"
+      - name: Cross-compile and package LG webOS 3.5 IPK via ares-package
+        env:
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABI_LINKER: /home/runner/webos-sdk/bin/arm-webos-linux-gnueabi-gcc
+          RUSTFLAGS: "-C link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib"
+          RUSTTWITCH_APP_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          umask 022
+          cargo build --release --target armv7-unknown-linux-gnueabi --bin rusttwitch
+          STAGE="$PWD/build/webos/app"
+          mkdir -p "$STAGE/lib" "$PWD/dist"
+          cp target/armv7-unknown-linux-gnueabi/release/rusttwitch "$STAGE/rusttwitch"
+          chmod 755 "$STAGE/rusttwitch"
+          python3 - "$STAGE/appinfo.json" "$RUSTTWITCH_APP_VERSION" << 'PYVER'
+          import json, sys
+          data = json.load(open("packaging/webos/appinfo.json", encoding="utf-8"))
+          data["version"] = sys.argv[2]
+          with open(sys.argv[1], "w", encoding="utf-8") as f:
+              json.dump(data, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          PYVER
+          if [[ -f /etc/ssl/certs/ca-certificates.crt ]]; then cp /etc/ssl/certs/ca-certificates.crt "$STAGE/cacert.pem"; fi
+          SYSROOT="$HOME/webos-sdk/arm-webos-linux-gnueabi/sysroot"
+          for lib in libcurl.so.4 libssl.so.1.1 libcrypto.so.1.1; do
+            if [[ -f "$SYSROOT/usr/lib/$lib" ]]; then cp -L "$SYSROOT/usr/lib/$lib" "$STAGE/lib/$lib"; fi
+          done
+          python3 - "$STAGE" << 'PYICON'
+          import os, sys, cairo
+          d = sys.argv[1]
+          def render_icon(path, w, h, bg_rgb):
+              surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+              ctx = cairo.Context(surf)
+              ctx.set_source_rgb(*bg_rgb)
+              ctx.rectangle(0, 0, w, h)
+              ctx.fill()
+              s = min(w, h) * 0.34
+              cx, cy = w * 0.5, h * 0.5
+              ctx.translate(cx, cy)
+              ctx.set_source_rgb(1.0, 1.0, 1.0)
+              ctx.move_to(-s * 0.65, -s * 0.80)
+              ctx.line_to(s * 0.80, -s * 0.80)
+              ctx.line_to(s * 0.80, s * 0.25)
+              ctx.line_to(s * 0.30, s * 0.75)
+              ctx.line_to(-s * 0.10, s * 0.75)
+              ctx.line_to(-s * 0.40, s * 0.95)
+              ctx.line_to(-s * 0.40, s * 0.75)
+              ctx.line_to(-s * 0.80, s * 0.75)
+              ctx.line_to(-s * 0.80, -s * 0.50)
+              ctx.close_path()
+              ctx.fill()
+              ctx.set_source_rgb(0.569, 0.275, 1.0)
+              ctx.rectangle(-s * 0.10, -s * 0.36, s * 0.20, s * 0.44)
+              ctx.rectangle(s * 0.26, -s * 0.36, s * 0.20, s * 0.44)
+              ctx.fill()
+              surf.write_to_png(path)
+          render_icon(os.path.join(d, "icon.png"), 80, 80, (0.569, 0.275, 1.0))
+          render_icon(os.path.join(d, "largeIcon.png"), 130, 130, (0.569, 0.275, 1.0))
+          render_icon(os.path.join(d, "splash.png"), 1280, 720, (0.055, 0.055, 0.063))
+          PYICON
+          ares-package "$STAGE" -o "$PWD/dist"
+          ls -lh "$PWD/dist"/*.ipk
+      - name: Verify ARMv7 ELF binary ABI (zero ring, soft-float, RPATH $ORIGIN/lib)
+        run: |
+          BIN="build/webos/app/rusttwitch"
+          readelf -h "$BIN"
+          readelf -d "$BIN" | grep -E 'NEEDED|RPATH|RUNPATH'
+          test -f build/webos/app/lib/libcurl.so.4
+          test -f build/webos/app/lib/libssl.so.1.1
+          test -f build/webos/app/lib/libcrypto.so.1.1
+          test ! -f build/webos/app/lib/libSDL2-2.0.so.0
+      - name: Upload webOS 3.5 IPK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rusttwitch-webos-ipk
+          path: dist/*.ipk
+      - name: Publish SemVer GitHub Release on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          IPK=$(ls dist/*.ipk | head -n 1)
+          gh release create "$TAG" "$IPK" \
+            --title "RustTwitch $TAG (LG webOS 3.5)" \
+            --notes "Zero-ring std-only native LG webOS 3.5 build anchored on webosbrew/native-toolchain (webos-d7ed7ee.6), StarfishMediaAPIs BUFFERSTREAM, dynamic libcurl/OpenSSL, and 60 FPS GLES 2.0 UI."

@@ -1,0 +1,9 @@
+[package]
+name = "rusttwitch-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Platform-agnostic 60 FPS Twitch TV UI, Roboto Cyrillic atlas, SVG icons, and software verifier"
+
+[dependencies]
+rusttwitch-core = { path = "../rusttwitch-core" }

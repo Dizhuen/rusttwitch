@@ -1,0 +1,10 @@
+[package]
+name = "rusttwitch-webos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "LG webOS 3.5 SDL2, GLES 2.0 renderer, StarfishMediaAPIs, and NDL DirectMedia backend"
+
+[dependencies]
+rusttwitch-core = { path = "../rusttwitch-core" }
+rusttwitch-ui = { path = "../rusttwitch-ui" }

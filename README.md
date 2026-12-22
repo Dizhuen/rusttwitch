@@ -1,10 +1,11 @@
-# rusttwitch (`org.rusttwitch.app`)
+# RustTwitch for LG webOS 3.5
 
-Native Rust Twitch TV client with 100% 7TV feature parity for LG webOS 3.5 (`armv7-unknown-linux-gnueabi`, Mali-400 MP, GLES 2.0, `glibc 2.12.2`) and desktop/CI.
+Native zero-dependency Rust Twitch + 7TV TV client for LG webOS 3.5 (`org.rusttwitch.app`), built on the proven zero-ring architecture of `RustTube`:
 
-## Architecture
+- **Zero external crates** (`std`-only, zero `ring`, zero `rustls`, zero `tokio`, zero `glibc_compat.c`)
+- **LG webOS 3.5 native runtime:** dynamic `libSDL2-2.0.so.0` (system, never bundled) + GLES 2.0 + `StarfishMediaAPIs` (`BUFFERSTREAM`) + `AcbAPI` + bundled `libcurl.so.4`/`libssl.so.1.1`/`libcrypto.so.1.1`
+- **Dual-container live HLS player:** supports both CMAF fMP4 (`#EXT-X-MAP` + `moof`/`mdat`) and MPEG-TS (`0x47`), outputting H.264 Annex-B + AAC ADTS
+- **Live Twitch IRCv3 chat over WSS:443** (`wss://irc-ws.chat.twitch.tv:443`) + 7TV global/channel emotes
+- **Built-in LAN diagnostics:** `http://<TV-IP>:<port>/logs` with 6-digit PIN
 
-- Complete architectural specification: [`docs/RFD_0001_0003_COMPLETE.md`](docs/RFD_0001_0003_COMPLETE.md)
-- 10-crate DAG workspace following Oxide RFD 79, RFD 397, RFD 400, and RFD 619:
-  `twitch-api-versions` -> `twitch-types` -> `twitch-core` -> `{twitch-net, twitch-chat-7tv, twitch-media, twitch-render}` -> `twitch-ui` -> `twitch-webos` -> `twitch-app`.
-- Full 7TV parity grounded in `SevenTV/Extension@4b82e4df873152b951c51159e4d59cf4b59a176c` (all 106 `declareConfig` keys, EventAPI v3, BTTV/FFZ providers, zero-width composition, GLES 2.0 paints, ModSlider, ModLogs, UserCard, ChatTrays).
+See `AGENTS.md`, `PLAN.md`, and `HANDOFF.md` for architecture, invariants, and build/verification commands.

@@ -1,0 +1,16 @@
+[package]
+name = "rusttwitch-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RustTwitch LG webOS 3.5 native TV client entry point"
+
+[[bin]]
+name = "rusttwitch"
+path = "src/main.rs"
+
+[dependencies]
+rusttwitch-core = { path = "../rusttwitch-core" }
+rusttwitch-player = { path = "../rusttwitch-player" }
+rusttwitch-ui = { path = "../rusttwitch-ui" }
+rusttwitch-webos = { path = "../rusttwitch-webos" }

@@ -1,0 +1,8 @@
+[package]
+name = "rusttwitch-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency std-only core, libcurl HTTP, OpenSSL TLS, Twitch GQL/Usher, 7TV v3, and IRCv3 for RustTwitch"
+
+[dependencies]
